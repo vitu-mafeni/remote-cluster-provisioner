@@ -103,6 +103,7 @@ func vpnModeString(disabled bool) string {
 func withEffectiveVPNMode(c *infrav1.RemoteCluster) *infrav1.RemoteCluster {
 	cp := c.DeepCopy()
 	cp.Spec.DisableVPN = effectiveVPNDisabled(c)
+	applyRecordedSafetyMode(cp)
 	return cp
 }
 

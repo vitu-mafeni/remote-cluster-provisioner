@@ -378,6 +378,179 @@ Key fields to get right:
 - **`gitConfig.enable`** — a **string** `"true"`/`"false"`, not a bare `true`/`false`. Only when
   `"true"` does the platform stack get deployed via GitOps.
 
+#### Provisioning a host that already runs workloads (`spec.safety`)
+
+The standard flow assumes it owns the machine: it stops and disables
+`unattended-upgrades`, runs `kubeadm reset`, `killall -9 crio conmon crun`, `crio wipe`,
+`swapoff`, `sysctl --system`, reconfigures time synchronization, installs the runtime
+package with `--force-overwrite`, and its teardown purges the NVIDIA container toolkit,
+deletes `/etc/cdi`, `/etc/containers` and `/var/lib/containers` and runs `apt autoremove`.
+On a shared GPU server that also runs Docker containers this can interrupt other people's
+work. Set `spec.safety.mode: PreserveExisting` to provision such a host without disturbing
+it (`Standard`, the default, is the historical behaviour; a RemoteCluster without
+`spec.safety` is unchanged). Sample: `config/samples/infra_v1_remotecluster_preserve_existing.yaml`. The runbook for the Hallym DGX
+(pre-install checklist, the RemoteCluster to apply, post-install checks, rollback and the open risks) is `docs/hallym-install.md`.
+
+```yaml
+spec:
+  disableVPN: true            # required
+  nodeInfo: { nodeType: control-plane, hardwareType: gpu }
+  safety:
+    mode: PreserveExisting
+    gpuAllowList:             # required on a GPU node: nvidia-smi -L
+      - "GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+```
+
+| Field | Meaning |
+|---|---|
+| `mode` | `Standard` (default) or `PreserveExisting`. |
+| `gpuAllowList` | GPU UUIDs the platform may use. Required on a GPU node; each must exist and be idle. |
+| `protectedServices`, `protectedFiles` | Added to the protected set (defaults below). Files may be globs. |
+| `acknowledgedFindings` | Blocking findings a human accepts. Only `disk-low`, `gpu-allowlist-busy`, `existing-config-files` and `kubectl-shadowed` can be acknowledged. |
+| `skipPackageVariants` | Extra PackageVariants not to create. The GPU Operator variant is created, with the driver, container toolkit, device plugin, MIG manager and DCGM forced off (a `starlark` function in its pipeline), so the host's own driver and NVIDIA runtimes stay in charge; only node feature discovery, GPU feature discovery and the DCGM exporter run. |
+| `runtimeExcludePaths` | Files of the `cnlab-runtime` package that are not installed because the host already has them, typically `/usr/bin/runc` (owned by Docker's `containerd.io`). CRI-O then uses the host's runc. |
+| `firewall.manage`, `firewall.podToHostPorts`, `firewall.apiServerCIDRs` | Opt in to ufw rules the operator adds (never removes). |
+
+**What it does**
+
+1. **Preflight (read-only).** Before anything is changed the operator reads the host and
+   evaluates it. A finding that would disturb the host blocks provisioning: the
+   RemoteCluster goes `Failed` with reason `SafetyBlocked`, does *not* consume the retry
+   budget, and the preflight is re-run every minute until the cause is fixed.
+
+   | Code | Blocks when | Acknowledgeable |
+   |---|---|---|
+   | `existing-kubernetes` | kubelet, crio, k3s, RKE2 or MicroK8s is running, or `/etc/kubernetes/{admin,kubelet}.conf` exists | no |
+   | `ports-in-use` | a port Kubernetes needs (6443, 10250, 2379, ...) is taken | no |
+   | `cidr-overlap` | a host route/address overlaps the pod (`10.244.0.0/16`) or service (`10.96.0.0/12`) range | no |
+   | `hostname-invalid` | the hostname is not a valid node name (for example upper case) | no |
+   | `vpn-not-supported` | `spec.disableVPN` is not `true` | no |
+   | `gpu-allowlist-required` / `-unknown` | GPU node without an allow-list, or a UUID the host does not have | no |
+   | `gpu-allowlist-busy` | an allow-listed GPU has a compute process | yes |
+   | `disk-low` | less than 15% free on the filesystem of `/var/lib` (kubelet would be in DiskPressure) | yes |
+   | `existing-config-files` | the host already has the Kubernetes/CRI-O apt definitions, `/etc/default/kubelet` or the kubelet CRI-O drop-in | yes |
+   | `runtime-runc-collision` | `/usr/bin/runc` exists (owned by another package, e.g. Docker's `containerd.io`, or by nobody) and the `cnlab-runtime` package ships its own, which is never overwritten. Fix: `runtimeExcludePaths: ["/usr/bin/runc"]` | no (the exclusion is the fix) |
+   | `kubectl-shadowed` | the `kubectl` on `PATH` is k3s's embedded kubectl (a k3s leftover): it defaults to `/etc/rancher/k3s/k3s.yaml` and ignores `~/.kube/config`, which every kubectl step relies on. Remove or rename that link first | yes |
+
+   Warnings and information (not blocking): active `ufw` (with the rules to add), running
+   Docker containers, swap on, host clock not synchronized, existing container storage,
+   k3s remnants.
+2. **Baseline.** The first phase records the state of the protected set in
+   `/var/lib/cnlab-provisioner/baseline.snap`: PID and start time of `docker`,
+   `containerd`, `nvidia-fabricmanager`, `nvidia-dcgm`, `nvidia-persistenced`, `ssh`, and the
+   SHA-256 of `/etc/docker/daemon.json`, `/etc/containerd/config.toml`,
+   `/etc/nvidia-container-runtime/config.toml`, `/usr/local/nvidia/toolkit/*`, `/etc/cdi/*`,
+   `/var/run/cdi/*`, the Docker/containerd/runc binaries, the NVIDIA toolkit binaries, the
+   Docker and containerd unit files, the ufw rule files and `sshd_config`.
+3. **Drift guard.** After every phase the protected state is compared with the baseline. A
+   restarted service or a changed/removed file stops provisioning at once
+   (`EnvironmentDrift`) and sets the annotation `infra.dcn.ssu.ac.kr/safety-halt`. The
+   operator does not touch the host again until you have investigated and removed it:
+   `kubectl annotate remotecluster <name> infra.dcn.ssu.ac.kr/safety-halt-`.
+4. **Different steps.** Every apt install is simulated first and refused if it would remove,
+   upgrade or downgrade an installed package (`SAFETY-APT`); the runtime package is installed
+   without `--force-overwrite` after a check that none of its files already exists on the host
+   (`SAFETY-COLLISION`); swap stays on (`failSwapOn: false`); sysctls are applied with
+   `sysctl -w` and inotify limits are only raised; the clock is only checked; NFS is exported
+   to the node and the pod range instead of `*`; CNI plugins never overwrite files; CRI-O is
+   only started (nothing is wiped or killed); the nvidia-legacy CRI-O handler never writes
+   into an existing `/usr/local/nvidia/toolkit`, which Docker's NVIDIA runtimes use.
+5. **No GPU is exposed.** The node is not labelled `gpu=on` (that starts the GPU device
+   plugin, which advertises every GPU of the host, busy ones included). The allow-list is
+   recorded as the node annotation `infra.dcn.ssu.ac.kr/gpu-allowlist` and the label
+   `infra.dcn.ssu.ac.kr/gpu-exposure=pending`. The GPU Operator is deployed with its driver,
+   container toolkit, device plugin, MIG manager and DCGM switched off (a function in the
+   `gpu-operator-variant` pipeline), so it runs on the host's own driver and toolkit. The Volcano
+   vGPU device plugin variant gets a second function that sets `NVIDIA_VISIBLE_DEVICES` of the
+   plugin and its monitor to the allow-list and takes both containers out of privileged mode
+   (a privileged container is given every GPU whatever that variable says). Labelling the node
+   `gpu=on` yourself, after agreeing it with the users, then exposes the allow-listed GPUs only.
+   Check `kubectl get node -o jsonpath='{.status.allocatable}'`: `volcano.sh/vgpu-number` must be
+   10 x the number of allow-listed GPUs. The plugin's hostPath volumes create `/usr/local/vgpu`
+   on the host when it starts; the ledger does not know it, so remove it by hand if you take
+   the plugin out again.
+6. **Delete.** The teardown removes only what the node's ledger lists: the files the
+   provisioner created (and only from a fixed list of paths), the systemd units it enabled,
+   its NFS export lines and fstab entry, its ufw rules (by the `cnlab-provisioner` comment),
+   and the packages it installed, unless purging them would remove anything else. It never
+   runs `apt autoremove`, never touches `/etc/cdi`, `/etc/containers` or
+   `/var/lib/containers`, and never purges the NVIDIA toolkit. The mode a node was
+   provisioned with is recorded (`infra.dcn.ssu.ac.kr/provisioned-safety-mode`), so editing
+   `spec.safety.mode` afterwards cannot make the teardown destructive.
+
+**Known limits.** The guard covers what the operator runs over SSH. It does not cover what
+the CNI, kube-proxy or the platform's PackageVariants do inside the cluster (Cilium installs
+eBPF programs and iptables chains and adjusts some interface sysctls; the NFS server and
+Longhorn's `iscsid` are host services). The interplay of an active `ufw` with the CNI must be
+rehearsed on a machine with the same firewall policy before the real host; this is why
+`firewall.manage` is opt-in. A user in the `docker` group can still start a container on a
+GPU you gave to the platform; that needs an agreement with the users. Because no node is labelled `gpu=on` in this mode, the GPU device plugin (the Volcano
+vGPU plugin) is not scheduled until you label the node yourself; when you do, it sees the
+allow-listed GPUs only (see 5 above). If the allow-listed GPUs are in `nvidia-smi` as indexes
+that can change after a reboot, prefer UUIDs, which the allow-list requires anyway.
+
+#### Exposing GPUs to the platform (PreserveExisting)
+
+The install leaves the vGPU plugin off. Two independent, deliberate switches decide what the platform may use; the operator
+changes neither after the install.
+
+| Switch | Where | Effect |
+|---|---|---|
+| the node label `gpu=on` | `kubectl label node <node> gpu=on` | starts the Volcano vGPU device plugin (its nodeSelector is `gpu: "on"`) |
+| the allow-list function | the mutator `preserve-existing-vgpu-allowlist` in the PackageVariant `volcano-vgpu-device-plugin-variant` (management cluster) | limits the plugin to `spec.safety.gpuAllowList` (`NVIDIA_VISIBLE_DEVICES` and `privileged: false` on the plugin and its monitor) |
+
+**Allow-listed GPUs only:** label the node, nothing else. **All GPUs of the host:**
+
+1. Agree it with the users first. The platform's vGPU limits (HAMi-core) bind the platform's pods only; a process of the host's
+   owners on the same card shares its memory with them. Prefer to add idle GPUs.
+2. Remove the allow-list function. On the management cluster: `kubectl edit packagevariant volcano-vgpu-device-plugin-variant` and
+   delete the `configMap` mutator named `preserve-existing-vgpu-allowlist` (to add only some GPUs instead, edit the UUID list in
+   its `source`). Approve the new package revision the way you approve any revision (the policy
+   `approval.nephio.org/policy: initial` approves only the first one). The rehearsal proved the cluster side of this step:
+   deleting that entry from the HelmRelease makes Flux roll the plugin, and the node then advertises 10 vGPU slices per GPU and
+   registers every card; putting the entry back restores the allow-list. The Porch re-render and approval were not rehearsed.
+3. `kubectl label node <node> gpu=on infra.dcn.ssu.ac.kr/gpu-exposure=exposed --overwrite`
+4. Check, as root on the node (`export KUBECONFIG=/etc/kubernetes/admin.conf`):
+   `kubectl -n kube-system get pods -l name=volcano-device-plugin` (Running 2/2),
+   `kubectl get node -o jsonpath='{.items[0].status.allocatable}'` (`volcano.sh/vgpu-number` = 10 x the GPUs exposed),
+   `kubectl -n kube-system exec ds/volcano-device-plugin -c volcano-device-plugin -- nvidia-smi -L` (lists the GPUs exposed),
+   and the node annotation `volcano.sh/node-vgpu-register` (one entry per card; this is what the platform's inventory reads).
+5. Set the team quotas in the admin portal (Capacity) to what is now on offer.
+
+To go back: put the mutator back (or restore the PackageVariant) and `kubectl label node <node> gpu-`. Pods that hold vGPUs
+keep running while the plugin restarts. The plugin creates `/usr/local/vgpu` on the host (not in the ledger): remove it by hand
+if you take the plugin out for good.
+
+**What the platform does while `gpu=on` is withheld** (read from the code, not rehearsed with the platform's own pods):
+
+- Works: sign-in and Keycloak, teams, storage and quotas, git, images, the admin pages, node pages, and the DCGM-based GPU
+  dashboards and alerts. DCGM reads every GPU of the host (the rehearsal saw the owners' busy GPU at 100 %).
+- The GPU inventory is read from the GPU Operator's feature labels (`nvidia.com/gpu.count`), so the platform lists ALL the
+  host's GPUs, not the allow-list, and when a node advertises no vGPU resource it counts one slot per card
+  (`core/k8s.py` `_detect_gpu`). The admin dashboard and the Capacity pages therefore show those GPUs as free capacity, the
+  "is there a GPU node" check (`gpu/node_availability.py`) passes, and the node is labelled `cnlab.io/gpu-mode=vgpu`
+  automatically (`gpu/mig_cluster.py` `ensure_mode_labels`).
+- A GPU workspace, training job or deployment is therefore accepted and created, and its pod stays Pending: Volcano finds no
+  `volcano.sh/vgpu-number`. The pending-reason notice only matches `nvidia.com/gpu` messages, so the UI may not explain why.
+  Tell the users, or keep GPU profiles unpublished, until the node is exposed.
+- Per-user and per-job GPU usage ("My GPU usage", train-job GPU figures) are empty: they need pods that hold vGPUs.
+- A node with GPUs is never part of the CPU pool (`core/k8s.py` `list_cpu_nodes`), with or without `gpu=on`. On a single-node
+  GPU server, CPU-only workspaces have no node to run on.
+- The platform's standalone DCGM DaemonSet (`k8s/monitoring/dcgm-exporter.yaml`) requires the label `hardware-type=gpu`; the
+  operator labels a one-box GPU control-plane node `hardware-type=cpu` and puts the GPU in
+  `infra.dcn.ssu.ac.kr/hardware-type=gpu`, so that DaemonSet does not schedule there. The GPU Operator's own DCGM exporter does
+  (it is the one the rehearsal checked).
+
+**What the install changes on the host while it runs** (all removed again by the teardown, which the rehearsal verified):
+Cilium's agent sets `net.ipv4.conf.all.rp_filter` to 0 and writes `/etc/sysctl.d/99-zzz-override_cilium.conf`, and adds iptables
+chains and jump rules (kube-proxy runs in IPVS mode: `KUBE-*`, Cilium: `CILIUM_*`), an `ip rule` for table 2004, pinned BPF
+objects and a cgroup mount. The ledger records the host's `rp_filter` before Cilium starts; the teardown deletes the drop-in,
+restores the value, removes the chains and the jump rules that point at them (never a table flush, never Docker's or ufw's),
+the `ip rule`, the pins and the mount, the controller's `kubeconfig-refresh` script and timer, and the `/tmp/catalog` and
+`/tmp/remote-cluster-provisioner` clones of the Addons phase. Left on purpose: kernel modules (`ip_vs`, `br_netfilter`,
+`overlay`; unloading `br_netfilter` takes the `bridge` module and every Docker bridge with it) and the kernel's IPVS table
+(inert once `kube-ipvs0` is gone). Docker, its bridges, published ports and ufw were identical before and after.
+
 ### 5.2 `NodeProvisionNetConfig` — shared cluster settings
 
 Normally created and kept up to date for you automatically (see [§8.1](#81-remotecluster-createupdatedelete)),

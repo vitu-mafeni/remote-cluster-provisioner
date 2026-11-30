@@ -59,6 +59,108 @@ type RemoteClusterSpec struct {
 	// or torn down, and spec.vpnConfig is ignored.
 	// +optional
 	DisableVPN bool `json:"disableVPN,omitempty"`
+
+	// Safety controls how invasive provisioning is on a host that already runs
+	// other workloads (a shared GPU server with Docker containers, a host with
+	// its own firewall, ...). Omit it (or use mode Standard) for the historical
+	// behaviour; use mode PreserveExisting to provision without disturbing the
+	// existing environment. See docs/controllers-user-guide.md.
+	// +optional
+	Safety *SafetyConfig `json:"safety,omitempty"`
+}
+
+// SafetyConfig configures the PreserveExisting provisioning mode.
+//
+// In PreserveExisting mode the operator runs a read-only preflight and refuses
+// to start when the host would be disturbed; it never runs the destructive
+// steps of the standard flow (kubeadm reset of an existing cluster, killall of
+// runtimes, apt upgrades or removals, time-sync, swap, driver, toolkit or CDI
+// changes, package purges); it keeps a node-side ledger of everything it
+// creates and proves after every phase that the protected state (Docker,
+// containerd and NVIDIA services and their configuration files) did not
+// change; and on delete it removes only what the ledger lists. It requires
+// spec.disableVPN=true.
+type SafetyConfig struct {
+	// Mode is Standard (default: the historical behaviour) or PreserveExisting.
+	// +kubebuilder:validation:Enum=Standard;PreserveExisting
+	// +kubebuilder:default=Standard
+	// +optional
+	Mode string `json:"mode,omitempty"`
+
+	// GPUAllowList lists the UUIDs (nvidia-smi -L) of the GPUs the platform may
+	// use. Required on a GPU node in PreserveExisting mode. The node is not
+	// labelled gpu=on and no GPU is exposed by the operator: the list is
+	// recorded as the node annotation infra.dcn.ssu.ac.kr/gpu-allowlist and the
+	// GPU device plugin must be restricted to it before anyone labels the node.
+	// Every listed GPU must be idle when provisioning starts.
+	// +optional
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:Pattern=`^GPU-[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`
+	GPUAllowList []string `json:"gpuAllowList,omitempty"`
+
+	// ProtectedServices are systemd units that must not be restarted, added to
+	// the defaults (docker, containerd, nvidia-fabricmanager, nvidia-dcgm,
+	// nvidia-persistenced, ssh).
+	// +optional
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:Pattern=`^[A-Za-z0-9@._:-]{1,100}\.(service|socket|timer|mount|path)$`
+	ProtectedServices []string `json:"protectedServices,omitempty"`
+
+	// ProtectedFiles are absolute paths or globs whose content must not change,
+	// added to the defaults (Docker and containerd configuration, the NVIDIA
+	// toolkit, CDI specs, ufw rule files, sshd_config).
+	// +optional
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:Pattern=`^/[A-Za-z0-9._@:+*?/-]{1,200}$`
+	ProtectedFiles []string `json:"protectedFiles,omitempty"`
+
+	// AcknowledgedFindings lists preflight finding codes a human accepts. Only
+	// disk-low, gpu-allowlist-busy, existing-config-files and kubectl-shadowed can
+	// be acknowledged; every other blocking finding can never be overridden.
+	// +optional
+	AcknowledgedFindings []string `json:"acknowledgedFindings,omitempty"`
+
+	// SkipPackageVariants lists extra PackageVariant names that are not created
+	// for this cluster. In PreserveExisting mode gpu-operator-variant is created
+	// with the driver, container toolkit, device plugin, MIG manager and DCGM
+	// forced off, so the host's own driver and NVIDIA runtimes stay in charge.
+	// +optional
+	SkipPackageVariants []string `json:"skipPackageVariants,omitempty"`
+
+	// RuntimeExcludePaths lists files of the cnlab-runtime package that must NOT be installed
+	// because the host already has them. PreserveExisting never overwrites a file, so a runtime
+	// package that ships /usr/bin/runc is refused on a host where Docker's containerd.io owns it;
+	// listing /usr/bin/runc here installs the package without that file and CRI-O then uses the
+	// host's runc. The preflight blocks with runtime-runc-collision until it is listed (or the
+	// host's runc is gone).
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:Pattern=`^/[A-Za-z0-9._@:+/-]{1,200}$`
+	RuntimeExcludePaths []string `json:"runtimeExcludePaths,omitempty"`
+
+	// Firewall optionally lets the operator add (never remove) the ufw rules a
+	// default-deny host needs. Without it the preflight only reports them.
+	// +optional
+	Firewall *SafetyFirewall `json:"firewall,omitempty"`
+}
+
+// SafetyFirewall configures the ufw rules the operator may add.
+type SafetyFirewall struct {
+	// Manage adds the rules below when ufw is active. Each rule is tagged with
+	// the comment cnlab-provisioner; deleting the RemoteCluster removes exactly
+	// those. Opt-in because the interplay of ufw and the CNI must be rehearsed.
+	// +optional
+	Manage bool `json:"manage,omitempty"`
+
+	// PodToHostPorts are the host TCP ports pods may reach (default 6443, 10250).
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	PodToHostPorts []int32 `json:"podToHostPorts,omitempty"`
+
+	// APIServerCIDRs may reach the API server on TCP 6443.
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	APIServerCIDRs []string `json:"apiServerCIDRs,omitempty"`
 }
 
 type VPNConfig struct {

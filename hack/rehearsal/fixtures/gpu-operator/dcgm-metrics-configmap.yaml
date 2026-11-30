@@ -1,0 +1,75 @@
+# DCGM exporter field list for the GPU Operator (referenced by dcgmExporter.config.name in helmrelease.yaml).
+# Apply before the HelmRelease:  kubectl apply -f dcgm-metrics-configmap.yaml
+# The key must be dcgm-metrics.csv. Format: <DCGM field>, <prometheus type>, <help>
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dcgm-metrics
+  namespace: gpu-operator
+data:
+  dcgm-metrics.csv: |
+    # Format: DCGM FIELD, Prometheus metric type, help message
+    # Existing fields — never remove one that is already collected.
+    DCGM_FI_DEV_GPU_UTIL,                    gauge, GPU utilization (percent of time that one or more kernels were running; 0-100).
+    DCGM_FI_DEV_MEM_COPY_UTIL,               gauge, Memory utilization (percent of time that device memory was read or written; 0-100).
+    DCGM_FI_DEV_FB_USED,                     gauge, Framebuffer memory used (MiB).
+    DCGM_FI_DEV_FB_FREE,                     gauge, Framebuffer memory free (MiB).
+    DCGM_FI_DEV_FB_RESERVED,                 gauge, Framebuffer memory reserved (MiB).
+    DCGM_FI_DEV_GPU_TEMP,                    gauge, GPU temperature (C).
+    DCGM_FI_DEV_MEMORY_TEMP,                 gauge, Memory temperature (C).
+    DCGM_FI_DEV_POWER_USAGE,                 gauge, Power draw (W).
+    DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION,    counter, Total energy consumption since the driver was last reloaded (in mJ).
+    DCGM_FI_DEV_SM_CLOCK,                    gauge, SM clock frequency (MHz).
+    DCGM_FI_DEV_MEM_CLOCK,                   gauge, Memory clock frequency (MHz).
+    DCGM_FI_DEV_ENC_UTIL,                    gauge, Encoder utilization (%).
+    DCGM_FI_DEV_DEC_UTIL,                    gauge, Decoder utilization (%).
+    DCGM_FI_DEV_PCIE_REPLAY_COUNTER,         counter, Total number of PCIe retries.
+    DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS,   counter, Number of remapped rows for correctable errors.
+    DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS, counter, Number of remapped rows for uncorrectable errors.
+    DCGM_FI_DEV_ROW_REMAP_FAILURE,           gauge, Whether remapping of rows has failed.
+    DCGM_FI_DEV_VGPU_LICENSE_STATUS,         gauge, vGPU License status.
+    DCGM_FI_PROF_GR_ENGINE_ACTIVE,           gauge, Ratio of time the graphics engine is active.
+    DCGM_FI_PROF_DRAM_ACTIVE,                gauge, Ratio of cycles the device memory interface is active.
+    DCGM_FI_PROF_PIPE_TENSOR_ACTIVE,         gauge, Ratio of cycles any tensor pipe is active.
+    DCGM_FI_PROF_PCIE_RX_BYTES,              gauge, The rate of data received over the PCIe bus (in bytes per second).
+    DCGM_FI_PROF_PCIE_TX_BYTES,              gauge, The rate of data transmitted over the PCIe bus (in bytes per second).
+    # In NVIDIA's default list for dcgm-exporter 4.8.4. Kept, so that wiring this list
+    # removes nothing that the default list gives.
+    DCGM_FI_DEV_XID_ERRORS,              gauge,   Value of the last XID error encountered.
+    DCGM_FI_DEV_NVLINK_BANDWIDTH_TOTAL,  gauge,   Aggregate NVLink throughput across all lanes (in MB/s).
+    DCGM_FI_DRIVER_VERSION,              label,   Driver Version
+    # Profiling fields for the dashboards, and FB_TOTAL, the memory size of a card or MIG instance.
+    # DCGM_FI_DEV_CLOCK_THROTTLE_REASONS is deliberately NOT added: the clock limit reasons
+    # come from the NVML exporter, one series per reason, and one reading has one source
+    # (docs/01-overview.md, Design decisions).
+    DCGM_FI_DEV_FB_TOTAL,                    gauge, Total framebuffer memory (MiB).
+    DCGM_FI_PROF_SM_ACTIVE,                  gauge, Ratio of cycles an SM has at least one warp resident.
+    DCGM_FI_PROF_SM_OCCUPANCY,               gauge, Ratio of resident warps to the theoretical maximum.
+    DCGM_FI_PROF_PIPE_TENSOR_HMMA_ACTIVE,    gauge, Ratio of cycles the HMMA (FP16/BF16) tensor pipe is active.
+    DCGM_FI_PROF_PIPE_TENSOR_IMMA_ACTIVE,    gauge, Ratio of cycles the IMMA (INT8) tensor pipe is active.
+    DCGM_FI_PROF_PIPE_TENSOR_DFMA_ACTIVE,    gauge, Ratio of cycles the DFMA (FP64) tensor pipe is active.
+    DCGM_FI_PROF_PIPE_FP64_ACTIVE,           gauge, Ratio of cycles the non-tensor FP64 pipe is active.
+    DCGM_FI_PROF_PIPE_FP32_ACTIVE,           gauge, Ratio of cycles the non-tensor FP32 pipe is active.
+    DCGM_FI_PROF_PIPE_FP16_ACTIVE,           gauge, Ratio of cycles the non-tensor FP16 pipe is active.
+    # The power limit the driver applies, drawn next to power usage. Field 164.
+    DCGM_FI_DEV_ENFORCED_POWER_LIMIT,        gauge, Effective power limit that the driver enforces (W).
+    # Interconnect and cache-residency fields, plotted by the dashboards. All eight are
+    # known fields in DCGM 4.5.0 (1011, 1012, 1076, 1078, 1080, 1081, 1082, 1083), so an
+    # unsupported one is skipped per line rather than emptying the registry. They are
+    # requested even where unsupported, for the same reason as PIPE_INT_ACTIVE below.
+    DCGM_FI_PROF_NVLINK_TX_BYTES,            gauge, The rate of data transmitted over NVLink (in bytes per second).
+    DCGM_FI_PROF_NVLINK_RX_BYTES,            gauge, The rate of data received over NVLink (in bytes per second).
+    DCGM_FI_PROF_C2C_TX_ALL_BYTES,           gauge, C2C bytes written across all links.
+    DCGM_FI_PROF_C2C_RX_ALL_BYTES,           gauge, C2C bytes read across all links.
+    DCGM_FI_PROF_HOSTMEM_CACHE_HIT,          gauge, Host memory cache hits.
+    DCGM_FI_PROF_HOSTMEM_CACHE_MISS,         gauge, Host memory cache misses.
+    DCGM_FI_PROF_PEERMEM_CACHE_HIT,          gauge, Peer memory cache hits.
+    DCGM_FI_PROF_PEERMEM_CACHE_MISS,         gauge, Peer memory cache misses.
+    # Requested even where unsupported. DCGM logs 'metric not enabled' and skips it,
+    # which is harmless — and its absence for a GPU is the evidence the support rule
+    # uses to report "not supported on this GPU" instead of a bare "No data"
+    # (60-prometheusrule-metric-support.yaml). Removing it would destroy that evidence.
+    DCGM_FI_PROF_PIPE_INT_ACTIVE,            gauge, Ratio of cycles the integer pipe is active.
+    # DCGM_FI_PROF_DMMA_CYCLES_ACTIVE_TOTAL stays out permanently. It is not a known field
+    # in this DCGM build, and an unknown field is FATAL rather than skipped: the exporter
+    # then serves nothing, so one bad line silently drops every other field.

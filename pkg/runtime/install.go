@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 
+	"dcn.ssu.ac.kr/infra/pkg/safety"
 	sshhelper "dcn.ssu.ac.kr/infra/pkg/ssh"
 )
 
@@ -60,6 +61,14 @@ func (c Config) Validate() error {
 // which reports only the step label and scrubbed output).
 func InstallSteps(cfg Config) []string {
 	cfg.ApplyDefaults()
+	if cfg.PreserveHost {
+		return []string{
+			installOrasCmd(cfg),
+			installRuntimeCmd(cfg),
+			configureDropInsCmdPreserve(),
+			strings.ReplaceAll(CNIPluginsInstallScript(), "--no-same-owner", "--no-same-owner --skip-old-files"),
+		}
+	}
 	return []string{
 		installOrasCmd(cfg),
 		installRuntimeCmd(cfg),
@@ -187,8 +196,12 @@ fi
 
 // installOrasCmd installs or upgrades ORAS to cfg.OrasVersion.
 func installOrasCmd(cfg Config) string {
-	return fmt.Sprintf(`set -euo pipefail
-ORAS_VER=%s
+	keep := ""
+	if cfg.PreserveHost {
+		keep = `if command -v oras >/dev/null 2>&1; then echo "[cnlab-runtime] ORAS is already present on this host: left as it is"; oras version; exit 0; fi
+`
+	}
+	return "set -euo pipefail\n" + keep + fmt.Sprintf(`ORAS_VER=%s
 ARCH=$(dpkg --print-architecture 2>/dev/null || uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 %s`, sshhelper.ShellQuote(cfg.OrasVersion), orasInstallSnippet)
 }
@@ -209,8 +222,13 @@ func installRuntimeCmd(cfg Config) string {
 			sshhelper.ShellQuote(cfg.Token), sshhelper.ShellQuote(cfg.Username))
 	}
 
+	guard, installBlock := "", installBlockStandard
+	if cfg.PreserveHost {
+		guard, installBlock = safety.AptGuardFunc(), preserveVars(cfg)+installBlockPreserve
+	}
+
 	return fmt.Sprintf(`set -euo pipefail
-REF=%[1]s
+%[6]sREF=%[1]s
 VERSION=%[2]s
 REGISTRY=%[3]s
 %[5]s
@@ -249,18 +267,99 @@ if [ -z "$DEB" ]; then
   rm -rf "$WORK"
   exit 1
 fi
-echo "[cnlab-runtime] installing $DEB"
-if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-overwrite "$DEB"; then
-  rm -rf "$WORK"
-  exit 1
-fi
+%[7]s
 sudo rm -f /var/cache/apt/archives/cnlab-runtime_*.deb
 cnlab-runtime version
 rm -rf "$WORK"
 echo "[cnlab-runtime] version $VERSION installed"`,
 		sshhelper.ShellQuote(cfg.ImageRef()), sshhelper.ShellQuote(cfg.Version),
-		sshhelper.ShellQuote(cfg.Registry), loginBlock, osVariantSnippet(cfg, "VERSION", "REF"))
+		sshhelper.ShellQuote(cfg.Registry), loginBlock, osVariantSnippet(cfg, "VERSION", "REF"), guard, installBlock)
 }
+
+// preserveVars defines the excluded paths for installBlockPreserve: the collision check skips them and
+// dpkg does not extract them. The paths were validated (plain absolute paths) by pkg/safety.
+func preserveVars(cfg Config) string {
+	if len(cfg.PathExclude) == 0 {
+		return ""
+	}
+	return "CNLAB_EXCLUDES=" + sshhelper.ShellQuote(" "+strings.Join(cfg.PathExclude, " ")+" ") + "\n"
+}
+
+// installBlockStandard installs the pulled deb, overwriting files other
+// packages own (the historical behaviour).
+const installBlockStandard = `echo "[cnlab-runtime] installing $DEB"
+if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-overwrite "$DEB"; then
+  rm -rf "$WORK"
+  exit 1
+fi`
+
+// installBlockPreserve refuses to install when any file of the deb already
+// exists on the host and is not owned by cnlab-runtime itself (that would be
+// overwritten, for example Docker's runc), then installs through the apt plan
+// guard, which also refuses removals and upgrades of installed packages. No
+// --force-overwrite.
+const installBlockPreserve = `echo "[cnlab-runtime] installing $DEB (PreserveExisting: no file is overwritten, no package removed or upgraded)"
+CLASH=0
+AUTOEX=""
+while IFS= read -r P; do
+  [ -n "$P" ] || continue
+  case "$P" in */) continue ;; esac
+  case "${CNLAB_EXCLUDES:-}" in *" $P "*) continue ;; esac # not installed (taken out of the package below)
+  if [ -e "$P" ] || [ -L "$P" ]; then
+    OWNER=$(dpkg -S "$P" 2>/dev/null | head -1 | cut -d: -f1 || true)
+    OWNER1="${OWNER%%,*}"
+    if [ "$OWNER" != "cnlab-runtime" ]; then
+      if [ -n "$OWNER1" ] && grep -qxF "pkg $OWNER1" "${CNLAB_DIR:-/var/lib/cnlab-provisioner}/ledger" 2>/dev/null; then
+        # a package this provisioner installed itself earlier (a dependency of skopeo, for example): not the host's file
+        echo "[cnlab-runtime] $P belongs to $OWNER1, installed earlier by this provisioner: it is kept and excluded from the runtime package"
+        AUTOEX="$AUTOEX $P"
+      else
+        echo "SAFETY-COLLISION: $P already exists on this host (owner: ${OWNER:-none}); refusing to overwrite it" >&2
+        CLASH=1
+      fi
+    fi
+  fi
+done < <(dpkg-deb --fsys-tarfile "$DEB" | tar -tf - | sed 's#^\.##')
+if [ "$CLASH" = 1 ]; then
+  rm -rf "$WORK"
+  exit 1
+fi
+EXLIST=$(echo $AUTOEX ${CNLAB_EXCLUDES:-})
+if [ -n "$EXLIST" ]; then
+  # dpkg --path-exclude does not skip dpkg's overwrite check (dpkg 1.21 still stops on a file that belongs to
+  # another package), so the excluded files are taken out of the package itself. This runs as root: the
+  # repacked package keeps every mode, owner and setuid bit of the original.
+  REPACK="$WORK/repack"
+  sudo rm -rf "$REPACK"
+  if ! sudo dpkg-deb -R "$DEB" "$REPACK"; then
+    sudo rm -rf "$REPACK"
+    rm -rf "$WORK"
+    exit 1
+  fi
+  for X in $EXLIST; do
+    sudo rm -f "$REPACK$X"
+    if [ -f "$REPACK/DEBIAN/md5sums" ]; then
+      awk -v p="${X#/}" '{ f=$0; sub(/^[0-9a-f]+  /, "", f); if (f != p) print }' "$REPACK/DEBIAN/md5sums" | sudo tee "$REPACK/DEBIAN/md5sums.new" >/dev/null
+      sudo mv "$REPACK/DEBIAN/md5sums.new" "$REPACK/DEBIAN/md5sums"
+    fi
+    if [ -f "$REPACK/DEBIAN/conffiles" ]; then
+      { grep -vxF -- "$X" "$REPACK/DEBIAN/conffiles" || true; } | sudo tee "$REPACK/DEBIAN/conffiles.new" >/dev/null
+      sudo mv "$REPACK/DEBIAN/conffiles.new" "$REPACK/DEBIAN/conffiles"
+    fi
+    echo "[cnlab-runtime] $X is left as it is on this host: it is not part of the installed runtime package"
+  done
+  if ! sudo dpkg-deb --root-owner-group -b "$REPACK" "$WORK/repacked.deb" >/dev/null; then
+    sudo rm -rf "$REPACK"
+    rm -rf "$WORK"
+    exit 1
+  fi
+  sudo rm -rf "$REPACK"
+  DEB="$WORK/repacked.deb"
+fi
+if ! cnlab_apt_install "$DEB"; then
+  rm -rf "$WORK"
+  exit 1
+fi`
 
 // osVariantSnippet returns bash that resolves the per-OS artifact variant on the
 // node when cfg.OSVariant is OSVariantAuto (empty otherwise, so scripts for
@@ -297,6 +396,18 @@ fi
 @VERSION@="${@VERSION@}-${CNLAB_OS_TAG}"
 @REF@="${@REF@%:*}:${@VERSION@}"
 echo "[cnlab-runtime] node is Ubuntu ${CNLAB_OS_VID}: using runtime ${@VERSION@}"`)
+}
+
+// configureDropInsCmdPreserve is configureDropInsCmd for a host that already
+// runs other workloads: every file is only created when absent, and an existing
+// CRIU configuration is never edited (the standard script appends allow-uprobes
+// to it and copies runc.conf over default.conf).
+func configureDropInsCmdPreserve() string {
+	s := configureDropInsCmd()
+	if i := strings.Index(s, "# Pre-existing runc.conf"); i >= 0 {
+		s = s[:i]
+	}
+	return s + "# PreserveExisting: an existing /etc/criu configuration is left as it is.\n"
 }
 
 // configureDropInsCmd checks whether each CRI-O / CRIU config file already

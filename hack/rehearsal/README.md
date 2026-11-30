@@ -1,0 +1,150 @@
+# Rehearsing a PreserveExisting install
+
+Two scripts, used together:
+
+| Script | Where it runs | What it does |
+|---|---|---|
+| `simulate-hallym-host.sh` | **on the target server** (copied and run by `rehearse.sh`, or by hand) | turns a disposable machine into a stand-in for the Hallym DGX H200 (from its root audit of 2026-11-27), takes a baseline, and later proves nothing was disturbed |
+| `rehearse.sh` | on the build host (needs `kind`, `docker`, `kubectl`, `go`, `ssh`) | runs the whole rehearsal end to end |
+
+## Reproducing the Hallym node on its own
+
+`hallym-node.sh` turns a disposable Ubuntu 22.04 VM into the Hallym environment (and proves afterwards that nothing was disturbed)
+without the management cluster and the operator: `check`, `setup`, `snapshot`, `verify`, `report`, `restore`. Run it on the VM as a sudo
+user, or from a workstation with `--target user@ip --ssh-key FILE` (it copies itself and `simulate-hallym-host.sh` over). `setup`
+reconfigures ufw and Docker, so it asks you to type the host name (or pass `--yes`). It is what `rehearse.sh target-setup` does, minus the
+rest of the rehearsal. The runbook for the real install is `docs/hallym-install.md`.
+
+## One command
+
+```bash
+hack/rehearsal/rehearse.sh all --target ubuntu@<server-ip> --ssh-key ~/.ssh/<key>
+```
+
+Stages (each can be run alone: `up`, `target-setup`, `blocked-paths`, `install`, `checks`, `delete`, `down`):
+
+1. **up** - an *isolated* management cluster (kind, its own kubeconfig in `~/.cnlab-rehearsal`), the CRDs of this
+   working tree, a stub for Porch's `PackageVariant` CRD, and the **new operator built from this tree running as a
+   local process** against it. The live management cluster is never touched: every `kubectl` goes through one wrapper
+   that refuses anything but the local kind cluster, and the operator runs with `HOME` redirected so it cannot fall
+   back to `~/.kube/config`.
+2. **target-setup** - copies and runs the simulation on the target and takes the baseline. It **reconfigures the
+   target**: ufw (reset to the Hallym rules), Docker (`daemon.json`, restart), sshd (extra port 20040), hostname,
+   timezone, 11 accounts, a loop-mounted `/raid/workspace`, fake NVIDIA services and six job containers. Everything
+   it changes is backed up first; you must type the target's address to continue (`--yes` skips).
+3. **gpu-job-start** - a real CUDA program (`gpujob/burn.cu`, compiled on the target in the CUDA devel image) is started in
+   Docker as one of the host owners' jobs on the target's *second* real GPU, the one outside the allow-list (`--allow-gpus 1`;
+   skipped with one real GPU). It writes a heartbeat and its kernels per second. From here on every host check includes it,
+   and `gpu-job-check` runs after the vGPU stage and after the teardown: same process (start time, restarts, PID) and no
+   10 s window below 80% of its own baseline throughput. In run 16: worst window 91%, longest pause 1 s, through the
+   install, the GPU Operator (its pods see all GPUs) and Volcano with the vGPU plugin.
+4. **toolkit-refusal** - `/usr/local/nvidia/toolkit` exists WITHOUT `nvidia-container-runtime.legacy` (as a toolkit
+   directory not made by the installer would be): the operator must refuse in the CRI-O phase (`SAFETY-REFUSED`), the
+   directory must be exactly as it was, no placeholder or CRI-O handler may appear, and the teardown must restore the
+   baseline.
+5. **blocked-paths** - a busy GPU in the allow-list must be refused (`gpu-allowlist-busy`) before anything changes,
+   and the host must still match the baseline afterwards.
+6. **install** - the real RemoteCluster with the allow-list = the target's real GPUs. The first result must be a
+   block by `kubectl-shadowed` (the imitated k3s `kubectl`); the script renames the leftover on the target and the
+   operator carries on by itself within a minute. The host is verified every 2 minutes while it runs.
+7. **checks** - `gpu-operator-variant` with its safe-values function, no node labelled `gpu=on`, the allow-list and
+   `gpu-exposure=pending` recorded on the node, the host undisturbed.
+8. **gpu-operator** - the safe-values function on the platform's HelmRelease, installed on the target; ClusterPolicy
+   must become ready on the host's driver and toolkit.
+9. **vgpu** - Volcano 1.15.3 and the vGPU device plugin as the platform ships them (`fixtures/volcano`, `fixtures/vgpu`;
+   the chart at the pinned commit). Without `gpu=on` the plugin must run nowhere; with `gpu=on` and without the
+   operator's allow-list function it exposes every GPU (the control); with the function it exposes only the allow-list
+   (needs `--allow-gpus 1` on a host with two real GPUs): the slices, what `nvidia-smi` inside the plugin lists, a
+   CUDA workload of the platform that lands on the allow-listed GPU and sees exactly one GPU, a second pod asking for GPU index 1
+   (the host owners' GPU) that must get `invalid device ordinal`, a request for more GPUs than allowed that stays unscheduled, and the host
+   undisturbed meanwhile.
+10. **delete** - deleting the RemoteCluster must leave the host as the baseline (ledger-driven teardown).
+11. **down** - stops the operator and deletes the kind cluster. `--keep` leaves the install in place.
+
+Options: `--ssh-port`, `--k8s-version`, `--runtime-version` / `--runtime-os-variant` (the `cnlab-runtime` artifact),
+`--timeout MIN`, `--manage-firewall` (let the operator add the ufw rules; opt-in), `--allow-gpus N` (how many of the
+target's real GPUs go into the allow-list, default 2), `--no-kubectl-fix`, `--keep`, `--yes`.
+
+### The target
+
+An Ubuntu 22.04 server you can reconfigure, with internet access and an SSH user with passwordless sudo (the operator
+runs `sudo` without a password); the address you give must be bound on the server. With real NVIDIA GPUs it runs in
+**hybrid mode**: up to 3 real, *idle* GPUs play the idle GPUs 2, 3 and 7 of the Hallym host (what the platform may
+use), the busy ones (0, 1, 4, 5, 6) are imitated in a `nvidia-smi` wrapper (it merges them with the real ones and
+passes everything else to the real binary). Without a GPU all 8 are imitated. It refuses a machine that runs
+Kubernetes, a DGX, busy GPUs, or Docker containers that are not part of the simulation.
+
+Undo (best effort, from the backup in `/var/lib/cnlab-sim/backup`; reinstalling the OS is the sure way):
+
+```bash
+sudo CNLAB_SIM_CONFIRM=this-is-a-disposable-vm ./simulate-hallym-host.sh restore
+```
+
+## What the simulation imitates
+
+Docker CE 27.5.1 / containerd 1.7.25 with the Hallym `daemon.json` (three NVIDIA runtimes, CDI, data-root on a
+separate `/raid/workspace`), six job containers that write a heartbeat every second (so an interruption is
+measurable), one container publishing 50050-50060, stopped containers and unused volumes (nothing may be pruned),
+a default-deny ufw (incoming and routed) with the audit's rule shape and DOCKER-USER rules, fail2ban, host listeners on
+25/3000/3306/5555/7474/7687/9090/9100, sshd on 22 and 20040, hostname `linux`, timezone Asia/Seoul, no swap,
+systemd-timesyncd, unattended-upgrades, the 11 accounts, and the k3s leftovers (`/etc/rancher`, and a
+`/usr/local/bin/kubectl` link to an imitated k3s that ignores `~/.kube/config`). `verify` checks containers and their
+start times, the job heartbeats (no pause longer than 3 s), service PIDs, protected files, ufw/iptables, ports,
+packages, fstab, exports, sysctls, hostname/timezone/swap and that no chrony was installed.
+
+## The GPU Operator in PreserveExisting mode
+
+The platform's `gpu-operator` HelmRelease (chart v26.3.3) sets only `ccManager`, `cdi`, `dcgm` and `dcgmExporter`; the
+driver, container toolkit, device plugin and MIG manager keep the chart defaults (on). On a host that has its own
+driver, its own NVIDIA container runtimes (Docker's `daemon.json` points at `/usr/local/nvidia/toolkit/...`) and running
+GPU jobs, those four would reach into the host.
+
+The operator therefore still creates `gpu-operator-variant`, and adds a `starlark` function to its pipeline that forces
+`driver`, `toolkit`, `devicePlugin`, `migManager` and `dcgm` to `enabled: false` in whatever HelmRelease the package
+ships (`safety.GPUOperatorSafeValuesSource`). Node feature discovery, GPU feature discovery and the DCGM exporter run;
+GFD's `nvidia.com/gpu.present=true` label is what the rest of the platform keys on. No manual drop-in or values edit is
+needed. The `gpu-operator` stage of this script runs that function (in docker, as kpt does) on the real HelmRelease
+(`fixtures/gpu-operator/`) and installs the result on the target.
+
+## The vGPU plugin in PreserveExisting mode
+
+The plugin loads NVML and advertises every GPU it can see; its chart sets `NVIDIA_VISIBLE_DEVICES=all` and has no value for
+it, and runs the containers privileged. Setting only the variable does not help: the rehearsal showed `nvidia-smi` inside
+the plugin still listing both GPUs and the node advertising 20 slices, because a privileged container gets every device
+node. The operator therefore adds a second `starlark` function to `volcano-vgpu-device-plugin-variant`
+(`safety.VGPUPluginAllowListSource`) that appends a post-renderer entry setting the variable to the allow-list and
+`privileged: false` for the plugin and the monitor. The `vgpu` stage checks the result on the target.
+
+## Cilium, the managed firewall, DCGM and Flux
+
+`network` (after the install, ufw default-deny incoming and routed, `--manage-firewall`): Cilium agent, operator and CoreDNS ready;
+a pod reaches another pod, a Service, cluster DNS, the Kubernetes API and the internet; the host reaches a pod and a NodePort
+(on the node address: kube-proxy runs in IPVS mode and does not serve NodePorts on 127.0.0.1); the ufw policy is unchanged and
+every rule the provisioner added carries the tag; Docker's published port, a container's outbound traffic and a new container
+work (`docker_net_check`, also before the install and after the teardown); the host is undisturbed with Cilium running.
+`network-after` (after the teardown): no Cilium/flannel/CNI interface, no `CILIUM`/`KUBE-*` iptables chain or rule (IPv4 and
+IPv6), no Cilium route, ip rule, sysctl drop-in or mount, `net.ipv4.conf.all.rp_filter` back at its value before the install
+(recorded by `gpu-job-start`), no `kubeconfig-refresh` unit or file, no BPF pins. The `gpu-operator` stage also reads the DCGM
+exporter's metrics: utilisation, memory and power of every GPU, and the host owners' busy GPU as busy. `flux` uses the Flux the
+operator's Addons phase installs (helm and source controllers) to deliver Volcano and the vGPU plugin from the platform's own
+HelmReleases, then rehearses "see all GPUs": delete the allow-list post-renderer from the HelmRelease (20 slices, both GPUs
+registered), put it back (10 slices).
+
+## What the simulation must not do to Docker
+
+The simulation unloads `br_netfilter` to imitate a host where it is not loaded. `modprobe -r br_netfilter` also unloads the
+`bridge` module it depends on, and that deletes every bridge device (docker0, br-*): the six job containers kept running (they
+only write heartbeats) but had no network, and no new container could start (`adding interface ... to bridge docker0 failed`).
+Nothing noticed, because the host check did not look at it. The simulation now unloads the module only when no bridge exists, and
+`verify` compares the bridge devices with the baseline and starts a new container on the default bridge. The operator never
+unloads kernel modules (it only loads `overlay` and `br_netfilter`), so this was the simulation's fault, not the install's.
+
+## Limits of the imitation
+
+It reproduces the interfaces the provisioner and the audit use (nvidia-smi output, units, files, ports, firewall
+shape), not the hardware: the busy GPUs exist only in `nvidia-smi` (NVML consumers such as the device plugin see just
+the real GPUs), there is no NVSwitch/Fabric Manager behaviour and no InfiniBand, and the runtime wrappers just call
+`runc`. The kind management cluster has no Porch/Nephio: the platform's own packages (Keycloak, JupyterHub,
+quota-api, ...) are **not** installed by this rehearsal; it covers the host-side install, the cluster base and the
+PackageVariant selection. The first run of `setup` on a real server may need small fixes (it installs packages and
+reconfigures ufw and sshd); all UUIDs, addresses and names are fake.

@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: volcano-vgpu-device-plugin-values
+  namespace: kube-system
+data:
+  values.yaml: |
+    # Only on nodes you converted (kubectl label node <node> gpu=on).
+    nodeSelector:
+      gpu: "on"
+    # The monitor container serves per-container GPU utilisation and memory on :9394 (scraped by k8s/monitoring, job volcano-vgpu-monitor); keep it on.
+    monitor:
+      enabled: true
+    deviceConfig:
+      nvidia:
+        deviceSplitCount: 10      # vGPU slices per physical card
+        deviceMemoryScaling: 1
+        deviceCoreScaling: 1
+        # One unit of volcano.sh/vgpu-memory in MiB. The plugin advertises GPU memory as one kubelet "device" per unit, and the kubelet
+        # drops a device list over 4 MiB of gRPC (about 64,000 devices): with 1 MiB units a node with more than 62 GiB of GPU memory
+        # (3 x 24 GB is enough) gets vgpu-memory = 0 and no pod with a memory limit can schedule there ("received message larger than
+        # max (4832718 vs. 4194304)" in the kubelet log). With 64 a node may hold up to 3.6 TiB of GPU memory, so no card or node count
+        # reaches the limit. Pods and quotas ask in these units. MUST equal GPU_MEMORY_FACTOR_MIB of the API (api/core/config.py).
+        gpuMemoryFactor: 64

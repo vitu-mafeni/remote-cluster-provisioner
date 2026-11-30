@@ -1,0 +1,113 @@
+# ============================================================================
+# RemoteCluster — provision a host that ALREADY RUNS OTHER WORKLOADS
+# (spec.safety.mode: PreserveExisting)
+#
+# For a shared GPU server that keeps running Docker containers, long jobs and
+# its own firewall while the platform is installed next to them. In this mode
+# the operator:
+#
+#   * runs a read-only preflight first and refuses to start (changing nothing)
+#     when the host would be disturbed: a running Kubernetes/k3s, busy ports,
+#     pod/service ranges that overlap host networks, a busy GPU in the
+#     allow-list, a nearly full disk, an upper-case hostname, files the standard
+#     steps would overwrite, ...;
+#   * never stops, resets, removes, upgrades or overwrites anything: no kubeadm
+#     reset of an existing cluster, no killall, no apt upgrade/removal (every
+#     apt install goes through a plan guard), no swapoff, no sysctl --system, no
+#     time-sync or timezone change, no driver/toolkit/CDI changes, no
+#     unattended-upgrades changes, no --force-overwrite of the runtime package;
+#   * records everything it creates in a ledger on the node
+#     (/var/lib/cnlab-provisioner) and, after every phase, proves that a baseline
+#     of the protected state (Docker, containerd, NVIDIA services and their
+#     configuration files, ufw rule files, sshd_config) did not change. Any
+#     change stops provisioning and sets the annotation
+#     infra.dcn.ssu.ac.kr/safety-halt;
+#   * does not expose any GPU: the node is NOT labelled gpu=on (that starts the
+#     GPU device plugin, which advertises EVERY GPU of the host). The allow-list
+#     is recorded as the node annotation infra.dcn.ssu.ac.kr/gpu-allowlist and
+#     the label infra.dcn.ssu.ac.kr/gpu-exposure=pending;
+#   * deploys the GPU Operator with its driver, container toolkit, device plugin, MIG manager and DCGM forced
+#     off (a function in the gpu-operator-variant pipeline), so the host's own driver and NVIDIA runtimes
+#     stay in charge; the vGPU device plugin is restricted to the allow-list (see docs/hallym-install.md);
+#   * on delete removes ONLY what the ledger lists.
+#
+# Requirements: spec.disableVPN must be true (the VPN setup is not covered by
+# the guard). All secret values are placeholders — replace every CHANGE_ME and
+# the example GPU UUIDs (nvidia-smi -L on the host).
+# ============================================================================
+apiVersion: infra.dcn.ssu.ac.kr/v1
+kind: RemoteCluster
+metadata:
+  name: shared-gpu-box
+  namespace: default
+  labels:
+    app.kubernetes.io/name: remote-cluster-provisioner
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  clusterName: "shared-gpu-box"
+
+  host: "192.0.2.10" # IP bound to a local interface on the node
+  port: "22"
+  user: "ubuntu"
+
+  disableVPN: true # required by PreserveExisting
+
+  nodeInfo:
+    nodeType: "control-plane"
+    hardwareType: "gpu"
+    softwareConfig:
+      kubernetesVersion: "v1.34.2"
+      schedulerType: "volcano"
+
+  auth:
+    passwordSecretRef:
+      name: shared-gpu-box-ssh
+      key: password
+
+  safety:
+    mode: PreserveExisting
+
+    # REQUIRED on a GPU node. Only these GPUs may be given to the platform, and
+    # every one of them must be idle when provisioning starts (a GPU with a
+    # compute process blocks the preflight). Leave the other GPUs to their users.
+    gpuAllowList:
+      - "GPU-00000000-0000-0000-0000-000000000002"
+      - "GPU-00000000-0000-0000-0000-000000000003"
+
+    # Optional: more units / files to protect (added to the defaults: docker,
+    # containerd, nvidia-fabricmanager, nvidia-dcgm, nvidia-persistenced, ssh and
+    # the Docker, containerd, NVIDIA toolkit, CDI, ufw and sshd configuration).
+    # protectedServices: ["my-job-runner.service"]
+    # protectedFiles: ["/etc/my-site/*.conf"]
+
+    # Optional: only disk-low, gpu-allowlist-busy, existing-config-files and
+    # kubectl-shadowed can be acknowledged; every other blocking finding can never
+    # be overridden.
+    # acknowledgedFindings: ["disk-low"]
+
+    # The cnlab-runtime package ships its own /usr/bin/runc. On a host where Docker's containerd.io
+    # owns it, the preflight blocks (runtime-runc-collision) until the file is excluded; CRI-O then
+    # uses the host's runc. Drop this line on a host that has no runc.
+    runtimeExcludePaths: ["/usr/bin/runc"]
+
+    # Optional: PackageVariants that are not created (the GPU Operator variant is created, with the safe values above).
+    # skipPackageVariants: ["harbor-variant"]
+
+    # Optional: let the operator ADD the ufw rules a default-deny host needs.
+    # Opt-in: rehearse the interplay of ufw and the CNI first. Each rule is tagged
+    # with the comment cnlab-provisioner; deleting the RemoteCluster removes exactly
+    # those. Without it the preflight only reports the rules.
+    # firewall:
+    #   manage: true
+    #   podToHostPorts: [6443, 10250]
+    #   apiServerCIDRs: ["198.51.100.0/24"]
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: shared-gpu-box-ssh
+  namespace: default
+type: Opaque
+stringData:
+  password: "CHANGE_ME"

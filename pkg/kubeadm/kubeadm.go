@@ -14,6 +14,7 @@ import (
 	infrav1 "dcn.ssu.ac.kr/infra/api/v1"
 	"dcn.ssu.ac.kr/infra/pkg/argocd"
 	pkgruntime "dcn.ssu.ac.kr/infra/pkg/runtime"
+	"dcn.ssu.ac.kr/infra/pkg/safety"
 	sshhelper "dcn.ssu.ac.kr/infra/pkg/ssh"
 	cryptossh "golang.org/x/crypto/ssh"
 )
@@ -361,6 +362,26 @@ printf '[crio.runtime]\nenable_cdi = true\ncdi_spec_dirs = ["/etc/cdi", "/var/ru
 	}
 }
 
+// gpuRuntimeSteps returns the CRI-O configuration of a GPU node: CDI, plus (with the Volcano scheduler) the
+// nvidia-legacy runtime handler. Worker and control-plane nodes get the same: a control-plane node that is
+// also the GPU node (a single-node cluster) needs the handler as much as a worker does, or every pod that asks
+// for runtimeClassName nvidia-legacy (the vGPU plugin, the GPU workloads, the GPU Operator's own pods in
+// PreserveExisting mode) fails with "failed to find runtime handler nvidia-legacy".
+func gpuRuntimeSteps(hardwareType, schedulerType string, safe bool) []string {
+	if !strings.EqualFold(hardwareType, "gpu") {
+		return nil
+	}
+	steps := crioCDIDropInSteps()
+	if schedulerType == "volcano" {
+		if safe {
+			steps = append(steps, safety.NVIDIARuntimeHandlerSteps()...)
+		} else {
+			steps = append(steps, nvidiaLegacyRuntimeSteps()...)
+		}
+	}
+	return steps
+}
+
 // nvidiaLegacyRuntimeSteps registers the GPU Operator toolkit's legacy NVIDIA
 // runtime ("nvidia-legacy") as a CRI-O runtime handler. Volcano's vGPU device
 // plugin needs it. The toolkit only lands in /usr/local/nvidia/toolkit after the
@@ -589,6 +610,21 @@ func InitializeControlPlane(client *sshhelper.Client, cluster *infrav1.RemoteClu
 
 	kubeadmConfig := kubeadmInitConfig(nodeIP, clean, cluster.Spec.ClusterName)
 
+	// PreserveExisting (spec.safety.mode): read-only preflight first, then the
+	// phases are transformed below so nothing on the host is stopped, reset,
+	// overwritten, removed or upgraded. Swap is left on: kubelet tolerates it.
+	safe := safety.Enabled(cluster)
+	var sp safety.Params
+	if safe {
+		if sp, err = prepareSafety(client, cluster, startPhase); err != nil {
+			return "", err
+		}
+		runtimeCfg.PreserveHost = true
+		runtimeCfg.PathExclude = sp.RuntimeExcludePaths
+		kubeadmConfig = strings.Replace(kubeadmConfig, "cgroupDriver: systemd\n", "cgroupDriver: systemd\nfailSwapOn: false\n", 1)
+		cgroupV1PreflightArg += " --ignore-preflight-errors=Swap"
+	}
+
 	// Mirrors the worker-join labeling logic below (see labelAndTaintCmd) so a
 	// single-node ("one box") cluster — where the control-plane node is also
 	// the only compute node — gets the same gpu=on label and PreferNoSchedule
@@ -625,6 +661,11 @@ func InitializeControlPlane(client *sshhelper.Client, cluster *infrav1.RemoteClu
 		)
 	}
 	postInitLabelCmd += " && kubectl label nodes --all infra.dcn.ssu.ac.kr/worker=true --overwrite"
+	if safe && nsHardwareType == "gpu" {
+		// gpu=on would start the GPU device plugin, which advertises every GPU of the
+		// host. Record the allow-list instead and leave the exposure to a human.
+		postInitLabelCmd = strings.ReplaceAll(postInitLabelCmd, " gpu=on ", " ") + " && " + gpuAllowlistCmd(sp, "nodes --all")
+	}
 
 	crioInstallSteps := pkgruntime.InstallSteps(runtimeCfg)
 	if s, err := insecureRegistriesConfStep(cluster.Spec.NodeInfo.SoftwareConfig); err != nil {
@@ -636,9 +677,7 @@ func InitializeControlPlane(client *sshhelper.Client, cluster *infrav1.RemoteClu
 	// is written during the CRI-O Install phase, i.e. before the CRI-O Start
 	// phase's first start, so no restart is needed under a running control
 	// plane and no phase is added (phase indices must stay stable for resume).
-	if strings.EqualFold(cluster.Spec.NodeInfo.HardwareType, "gpu") {
-		crioInstallSteps = append(crioInstallSteps, crioCDIDropInSteps()...)
-	}
+	crioInstallSteps = append(crioInstallSteps, gpuRuntimeSteps(cluster.Spec.NodeInfo.HardwareType, cluster.Spec.NodeInfo.SoftwareConfig.SchedulerType, safe)...)
 
 	phases := []ProvisionPhase{
 		// ── Phase 0: Cleanup ─────────────────────────────────────────────────────────
@@ -809,7 +848,7 @@ printf '[Unit]\nAfter=crio.service\nRequires=crio.service\n' \
 
 		// ── Phase 7: kubeadm init ─────────────────────────────────────────────────────
 		// kubeadm init is guarded by `test -f admin.conf` so it is safe to retry.
-		{Name: "kubeadm Init", Steps: append([]string{ControlPlaneTimeSyncStep(nodeIP, !cluster.Spec.DisableVPN)},
+		{Name: "kubeadm Init", Steps: append([]string{cpTimeSyncStep(nodeIP, cluster, safe)},
 			kubeadmInitSteps(kubeadmConfig, cgroupV1ConfigStep, cgroupV1PreflightArg)...)},
 
 		// ── Phase 8: Post-init ───────────────────────────────────────────────────────
@@ -931,8 +970,20 @@ EOF`,
 		}},
 	}
 
-	if err := runPhases(client, phases, startPhase, onPhaseComplete, runtimeCfg.Token, runtimeCfg.Username); err != nil {
-		return "", err
+	if safe {
+		phases = safeCPPhases(phases, sp, nodeIP)
+	}
+	if phaseHookForTest != nil {
+		return "", phaseHookForTest(phases)
+	}
+	var runErr error
+	if safe {
+		runErr = runPhasesGuarded(client, phases, startPhase, onPhaseComplete, sp, runtimeCfg.Token, runtimeCfg.Username)
+	} else {
+		runErr = runPhases(client, phases, startPhase, onPhaseComplete, runtimeCfg.Token, runtimeCfg.Username)
+	}
+	if runErr != nil {
+		return "", runErr
 	}
 
 	// ── Phase 11: ArgoCD configure ────────────────────────────────────────────────
@@ -952,6 +1003,12 @@ EOF`,
 		}
 		if onPhaseComplete != nil {
 			onPhaseComplete(CPPhaseNFSProvisioner)
+		}
+	}
+
+	if safe {
+		if err := guardCheck(client, sp, "Finalize", runtimeCfg.Token, runtimeCfg.Username); err != nil {
+			return "", err
 		}
 	}
 
@@ -1086,15 +1143,20 @@ func JoinWorkerNode(client *sshhelper.Client, cpClient *sshhelper.Client, cluste
 		return err, ""
 	}
 
+	// PreserveExisting (spec.safety.mode) of THIS worker: see InitializeControlPlane.
+	safe := safety.Enabled(cluster)
+	var sp safety.Params
+	if safe {
+		if sp, err = prepareSafety(client, cluster, startPhase); err != nil {
+			return err, ""
+		}
+		runtimeCfg.PreserveHost = true
+		runtimeCfg.PathExclude = sp.RuntimeExcludePaths
+	}
+
 	// GPU CDI steps are non-empty only for GPU nodes; the phase always exists so
 	// phase indices remain stable across node types.
-	var gpuCDISteps []string
-	if strings.EqualFold(cluster.Spec.NodeInfo.HardwareType, "gpu") {
-		gpuCDISteps = crioCDIDropInSteps()
-		if clusterParent.Spec.NodeInfo.SoftwareConfig.SchedulerType == "volcano" {
-			gpuCDISteps = append(gpuCDISteps, nvidiaLegacyRuntimeSteps()...)
-		}
-	}
+	gpuCDISteps := gpuRuntimeSteps(cluster.Spec.NodeInfo.HardwareType, clusterParent.Spec.NodeInfo.SoftwareConfig.SchedulerType, safe)
 
 	crioInstallSteps := pkgruntime.InstallSteps(runtimeCfg)
 	if s, err := insecureRegistriesConfStep(clusterParent.Spec.NodeInfo.SoftwareConfig); err != nil {
@@ -1235,8 +1297,20 @@ sudo systemctl restart crio || { sudo journalctl -xeu crio.service --no-pager >&
 		}
 	}
 
-	if err := runPhases(client, phases, startPhase, onPhaseComplete, runtimeCfg.Token, runtimeCfg.Username); err != nil {
-		return err, ""
+	if safe {
+		phases = safeWorkerPhases(phases, sp)
+	}
+	if phaseHookForTest != nil {
+		return phaseHookForTest(phases), ""
+	}
+	var runErr error
+	if safe {
+		runErr = runPhasesGuarded(client, phases, startPhase, onPhaseComplete, sp, runtimeCfg.Token, runtimeCfg.Username)
+	} else {
+		runErr = runPhases(client, phases, startPhase, onPhaseComplete, runtimeCfg.Token, runtimeCfg.Username)
+	}
+	if runErr != nil {
+		return runErr, ""
 	}
 
 	// Resolve the node name by matching the worker's node IP in the node address table.
@@ -1278,6 +1352,9 @@ sudo systemctl restart crio || { sudo journalctl -xeu crio.service --no-pager >&
 			"kubectl label node %s %s ml.dcn.ssu.ac.kr/provider=OnPrem --overwrite",
 			sshhelper.ShellQuote(nodeName), sshhelper.ShellQuote("hardware-type="+cluster.Spec.NodeInfo.HardwareType),
 		)
+	}
+	if safe && strings.EqualFold(cluster.Spec.NodeInfo.HardwareType, "gpu") {
+		labelAndTaintCmd = strings.Replace(labelAndTaintCmd, " gpu=on ", " ", 1) + " && " + gpuAllowlistCmd(sp, "node "+sshhelper.ShellQuote(nodeName))
 	}
 	if output, err := sshhelper.Run(cpClient, labelAndTaintCmd); err != nil {
 		return sshhelper.StepError(fmt.Sprintf("labelling/tainting worker node %s", nodeName), err, output), ""

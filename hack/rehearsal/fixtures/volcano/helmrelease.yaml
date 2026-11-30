@@ -1,0 +1,30 @@
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: volcano
+  namespace: volcano-system
+spec:
+  interval: 10m
+  chart:
+    spec:
+      chart: volcano
+      version: 1.15.3     # the version install.sh and the kind verification ran against
+      sourceRef:
+        kind: HelmRepository
+        name: volcano
+  install:
+    crds: CreateReplace
+    remediation:
+      retries: 3
+  upgrade:
+    crds: CreateReplace
+    remediation:
+      retries: 3
+  valuesFrom:
+  - kind: ConfigMap
+    name: volcano-values
+    valuesKey: values.yaml
+  - kind: ConfigMap
+    name: volcano-placement-policy
+    valuesKey: values.yaml
+    optional: true

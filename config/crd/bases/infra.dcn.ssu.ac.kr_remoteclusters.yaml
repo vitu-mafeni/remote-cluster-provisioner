@@ -259,6 +259,113 @@ spec:
                 type: object
               port:
                 type: string
+              safety:
+                description: |-
+                  Safety controls how invasive provisioning is on a host that already runs
+                  other workloads (a shared GPU server with Docker containers, a host with
+                  its own firewall, ...). Omit it (or use mode Standard) for the historical
+                  behaviour; use mode PreserveExisting to provision without disturbing the
+                  existing environment. See docs/controllers-user-guide.md.
+                properties:
+                  acknowledgedFindings:
+                    description: |-
+                      AcknowledgedFindings lists preflight finding codes a human accepts. Only
+                      disk-low, gpu-allowlist-busy, existing-config-files and kubectl-shadowed can
+                      be acknowledged; every other blocking finding can never be overridden.
+                    items:
+                      type: string
+                    type: array
+                  firewall:
+                    description: |-
+                      Firewall optionally lets the operator add (never remove) the ufw rules a
+                      default-deny host needs. Without it the preflight only reports them.
+                    properties:
+                      apiServerCIDRs:
+                        description: APIServerCIDRs may reach the API server on TCP
+                          6443.
+                        items:
+                          type: string
+                        maxItems: 32
+                        type: array
+                      manage:
+                        description: |-
+                          Manage adds the rules below when ufw is active. Each rule is tagged with
+                          the comment cnlab-provisioner; deleting the RemoteCluster removes exactly
+                          those. Opt-in because the interplay of ufw and the CNI must be rehearsed.
+                        type: boolean
+                      podToHostPorts:
+                        description: PodToHostPorts are the host TCP ports pods may
+                          reach (default 6443, 10250).
+                        items:
+                          format: int32
+                          type: integer
+                        maxItems: 32
+                        type: array
+                    type: object
+                  gpuAllowList:
+                    description: |-
+                      GPUAllowList lists the UUIDs (nvidia-smi -L) of the GPUs the platform may
+                      use. Required on a GPU node in PreserveExisting mode. The node is not
+                      labelled gpu=on and no GPU is exposed by the operator: the list is
+                      recorded as the node annotation infra.dcn.ssu.ac.kr/gpu-allowlist and the
+                      GPU device plugin must be restricted to it before anyone labels the node.
+                      Every listed GPU must be idle when provisioning starts.
+                    items:
+                      pattern: ^GPU-[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$
+                      type: string
+                    maxItems: 64
+                    type: array
+                  mode:
+                    default: Standard
+                    description: 'Mode is Standard (default: the historical behaviour)
+                      or PreserveExisting.'
+                    enum:
+                    - Standard
+                    - PreserveExisting
+                    type: string
+                  protectedFiles:
+                    description: |-
+                      ProtectedFiles are absolute paths or globs whose content must not change,
+                      added to the defaults (Docker and containerd configuration, the NVIDIA
+                      toolkit, CDI specs, ufw rule files, sshd_config).
+                    items:
+                      pattern: ^/[A-Za-z0-9._@:+*?/-]{1,200}$
+                      type: string
+                    maxItems: 64
+                    type: array
+                  protectedServices:
+                    description: |-
+                      ProtectedServices are systemd units that must not be restarted, added to
+                      the defaults (docker, containerd, nvidia-fabricmanager, nvidia-dcgm,
+                      nvidia-persistenced, ssh).
+                    items:
+                      pattern: ^[A-Za-z0-9@._:-]{1,100}\.(service|socket|timer|mount|path)$
+                      type: string
+                    maxItems: 64
+                    type: array
+                  runtimeExcludePaths:
+                    description: |-
+                      RuntimeExcludePaths lists files of the cnlab-runtime package that must NOT be installed
+                      because the host already has them. PreserveExisting never overwrites a file, so a runtime
+                      package that ships /usr/bin/runc is refused on a host where Docker's containerd.io owns it;
+                      listing /usr/bin/runc here installs the package without that file and CRI-O then uses the
+                      host's runc. The preflight blocks with runtime-runc-collision until it is listed (or the
+                      host's runc is gone).
+                    items:
+                      pattern: ^/[A-Za-z0-9._@:+/-]{1,200}$
+                      type: string
+                    maxItems: 16
+                    type: array
+                  skipPackageVariants:
+                    description: |-
+                      SkipPackageVariants lists extra PackageVariant names that are not created
+                      for this cluster. In PreserveExisting mode gpu-operator-variant is created
+                      with the driver, container toolkit, device plugin, MIG manager and DCGM
+                      forced off, so the host's own driver and NVIDIA runtimes stay in charge.
+                    items:
+                      type: string
+                    type: array
+                type: object
               user:
                 type: string
               vpnConfig:

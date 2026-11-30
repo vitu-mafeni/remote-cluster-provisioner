@@ -51,6 +51,7 @@ import (
 	infrav1 "dcn.ssu.ac.kr/infra/api/v1"
 	"dcn.ssu.ac.kr/infra/pkg/kubeadm"
 	pkgruntime "dcn.ssu.ac.kr/infra/pkg/runtime"
+	"dcn.ssu.ac.kr/infra/pkg/safety"
 	sshhelper "dcn.ssu.ac.kr/infra/pkg/ssh"
 	"dcn.ssu.ac.kr/infra/provider/onprem"
 )
@@ -429,6 +430,12 @@ func (r *RemoteClusterReconciler) reconcileProvisioning(ctx context.Context, clu
 	)
 	log.Info("Starting provisioning node for cluster")
 
+	// The PreserveExisting drift guard stopped a previous run: do not touch the
+	// host again until a human has looked at it and removed the annotation.
+	if res, halted := r.safetyHalted(ctx, cluster); halted {
+		return res, nil
+	}
+
 	// A worker that already joined must never be re-provisioned nor need a
 	// connection to its own host: finish its finalization through the
 	// control-plane only (and without spending the provisioning retry budget).
@@ -551,6 +558,10 @@ func (r *RemoteClusterReconciler) reconcileControlPlane(
 			sshClient.Conn.Close() //nolint:errcheck
 			return ctrl.Result{}, err
 		}
+		if err := r.recordProvisionedSafetyMode(ctx, cluster); err != nil {
+			sshClient.Conn.Close() //nolint:errcheck
+			return ctrl.Result{}, err
+		}
 
 		ch := make(chan controlPlaneJobResult, 1)
 		job := &controlPlaneJob{
@@ -594,7 +605,7 @@ func (r *RemoteClusterReconciler) reconcileControlPlane(
 			// Nothing completed on the host: release the VPN mode record so the
 			// user can still correct spec.disableVPN (no-op once a phase completed).
 			r.releaseVPNModeIfUntouched(ctx, cluster)
-			return r.fail(ctx, cluster, "ControlPlaneInitFailed",
+			return r.failProvisioning(ctx, cluster, "ControlPlaneInitFailed",
 				fmt.Errorf("initializing control plane: %w", res.err))
 		}
 
@@ -788,6 +799,9 @@ func (r *RemoteClusterReconciler) reconcileWorker(
 	if err := r.recordProvisionedVPNMode(ctx, cluster); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.recordProvisionedSafetyMode(ctx, cluster); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	err, nodeIP := kubeadm.JoinWorkerNode(
 		sshClient,
@@ -803,7 +817,7 @@ func (r *RemoteClusterReconciler) reconcileWorker(
 		// Failed before any phase completed: the host was not changed as far as we
 		// know, so release the VPN mode record and let the user fix the spec.
 		r.releaseVPNModeIfUntouched(ctx, cluster)
-		return r.fail(
+		return r.failProvisioning(
 			ctx,
 			cluster,
 			"WorkerJoinFailed",
@@ -1638,6 +1652,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now kubeconfig-refresh.timer
 echo "kubeconfig-refresh timer enabled"
 `, script, serviceUnit, timerUnit)
+	if effectiveSafetyEnabled(cluster) {
+		installCmd = safety.KubeconfigRefreshLedgerStep() + installCmd
+	}
 
 	out, err := sshhelper.Run(sshClient, installCmd)
 	if err != nil {
@@ -2484,6 +2501,7 @@ func (r *RemoteClusterReconciler) handleDelete(ctx context.Context, cluster *inf
 	// control-plane's mode). It is never written back.
 	work := cluster.DeepCopy()
 	work.Spec.DisableVPN = r.resolveVPNDisabledForDelete(ctx, cluster)
+	applyRecordedSafetyMode(work)
 
 	// Steps 1-2 take minutes of SSH work and must not be repeated because a later
 	// step failed and the reconcile re-entered: once attempted, they are recorded
@@ -2792,11 +2810,26 @@ func (r *RemoteClusterReconciler) resetNodeViaSSH(ctx context.Context, cluster *
 	log.Info("Resetting node via SSH", "host", cluster.Spec.Host)
 
 	script := buildNodeResetScript(effectiveVPNDisabled(cluster), cluster.Spec.NodeInfo.NodeType == "control-plane")
+	if safety.Enabled(cluster) {
+		// PreserveExisting: the standard script purges the NVIDIA container toolkit,
+		// deletes /etc/cdi, /etc/containers and /var/lib/containers and runs apt
+		// autoremove. This one removes only what the node's ledger lists.
+		log.Info("PreserveExisting teardown: removing only what the provisioner added", "host", cluster.Spec.Host)
+		script = safety.ResetScript()
+	}
 
 	out, err := sshhelper.Run(sshClient, script)
 	if err != nil {
 		log.Error(err, "node reset script reported errors", "output", out)
 		return fmt.Errorf("node reset: %w", err)
+	}
+	if safety.Enabled(cluster) {
+		// what the ledger-driven teardown removed, kept, or refused to remove (a package whose purge would take
+		// something else with it is left installed and reported here)
+		if len(out) > 3000 {
+			out = "..." + out[len(out)-3000:]
+		}
+		log.Info("PreserveExisting teardown output", "output", out)
 	}
 	log.Info("Node reset complete")
 	return nil
@@ -2976,6 +3009,8 @@ type packageVariantSpec struct {
 	// Do NOT use spec.packageContext.data — that only writes into kpt's internal
 	// package-context.yaml and never reaches apply-setters.
 	setters map[string]string
+	// mutators are extra KRM functions appended to spec.pipeline.mutators after apply-setters.
+	mutators []interface{}
 }
 
 func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context, cluster *infrav1.RemoteCluster) error {
@@ -3201,6 +3236,10 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 		})
 	}
 
+	variants = withoutPackageVariants(variants, skippedPackageVariants(cluster))
+	variants = withSafeGPUOperator(cluster, variants)
+	variants = withSafeVGPUPlugin(cluster, variants)
+
 	return r.upsertPackageVariants(ctx, cluster, variants)
 }
 
@@ -3373,6 +3412,7 @@ func (r *RemoteClusterReconciler) upsertPackageVariants(ctx context.Context, clu
 		// apply-setters resolves every `# kpt-set: ${KEY}` comment in the package.
 		// spec.packageContext.data only writes into kpt's internal package-context.yaml
 		// and never reaches apply-setters — do not use it for setter values.
+		var mutators []interface{}
 		if len(v.setters) > 0 {
 			configMap := make(map[string]interface{}, len(v.setters))
 			for k, val := range v.setters {
@@ -3380,14 +3420,14 @@ func (r *RemoteClusterReconciler) upsertPackageVariants(ctx context.Context, clu
 					configMap[k] = val
 				}
 			}
-			spec["pipeline"] = map[string]interface{}{
-				"mutators": []interface{}{
-					map[string]interface{}{
-						"image":     "ghcr.io/kptdev/krm-functions-catalog/apply-setters:v0.2.4",
-						"configMap": configMap,
-					},
-				},
-			}
+			mutators = append(mutators, map[string]interface{}{
+				"image":     "ghcr.io/kptdev/krm-functions-catalog/apply-setters:v0.2.4",
+				"configMap": configMap,
+			})
+		}
+		mutators = append(mutators, v.mutators...)
+		if len(mutators) > 0 {
+			spec["pipeline"] = map[string]interface{}{"mutators": mutators}
 		}
 
 		name, err := r.resolvePackageVariantName(ctx, cluster, v.name)

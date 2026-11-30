@@ -1,0 +1,110 @@
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: gpu-operator
+  namespace: gpu-operator
+
+spec:
+  interval: 10m
+  timeout: 30m
+
+  chart:
+    spec:
+      chart: gpu-operator
+      version: "v26.3.3"
+      sourceRef:
+        kind: HelmRepository
+        name: nvidia
+        namespace: gpu-operator
+
+  install:
+    createNamespace: true
+    crds: CreateReplace
+    remediation:
+      retries: 3
+
+  upgrade:
+    crds: CreateReplace
+    remediation:
+      retries: 3
+
+  values:
+    ccManager:
+      defaultMode: "off"
+      enabled: false
+      env:
+        - name: CC_CAPABLE_DEVICE_IDS
+          value: 0x2339,0x2331,0x2330,0x2324,0x2322,0x233d
+      image: k8s-cc-manager
+      imagePullPolicy: IfNotPresent
+      imagePullSecrets: []
+      repository: nvcr.io/nvidia/cloud-native
+      resources: {}
+      version: v0.1.1
+
+    cdi:
+      default: true
+      enabled: true
+
+    daemonsets:
+      annotations: {}
+      labels: {}
+      priorityClassName: system-node-critical
+      rollingUpdate:
+        maxUnavailable: "1"
+      tolerations:
+        - effect: NoSchedule
+          key: nvidia.com/gpu
+          operator: Exists
+      updateStrategy: RollingUpdate
+
+    dcgm:
+      args: []
+      enabled: false
+      env: []
+      image: dcgm
+      imagePullPolicy: IfNotPresent
+      repository: nvcr.io/nvidia/cloud-native
+      resources: {}
+      version: 4.3.1-1-ubuntu22.04
+
+    dcgmExporter:
+      enabled: true
+
+      env:
+        # Collection interval in ms.
+        - name: DCGM_EXPORTER_INTERVAL
+          value: "5000"
+        # Pod/namespace labels on the series, from kubelet's pod-resources API (kept ON). On a node whose GPUs are shared as virtual
+        # slices kubelet lists VIRTUAL device ids (card UUID + slot) that DCGM may not map back to a card, so the pod labels can be missing
+        # there; the platform then reads per-pod figures from the vGPU plugin's own monitor (job volcano-vgpu-monitor, see
+        # additionalScrapeConfigs in k8s/monitoring/prometheus-helmrelease.yaml), so keep that scrape too. If the DCGM scrape itself fails with this on, set it
+        # to "false" and the pod label setting below to false: every series is then keyed by the physical card only.
+        - name: DCGM_EXPORTER_KUBERNETES
+          value: "true"
+        - name: DCGM_EXPORTER_KUBERNETES_GPU_ID_TYPE
+          value: "uid"
+
+      hostPID: false
+      hostNetwork: false
+
+      image: dcgm-exporter
+      imagePullPolicy: IfNotPresent
+      repository: nvcr.io/nvidia/k8s
+
+      # The pod-labels RBAC the mapping needs.
+      kubernetes:
+        enablePodLabels: true
+
+      rbac:
+        create: true
+
+      # Field list (see dcgm-metrics-configmap.yaml in this directory): the ConfigMap must exist in this namespace.
+      config:
+        name: dcgm-metrics
+
+      # OFF: the one DCGM ServiceMonitor is gpu-monitoring/gpu-dcgm (k8s/monitoring/gpu-dcgm-servicemonitor.yaml), which both Prometheus
+      # instances scrape and which adds the metric contract's labels (device_uuid, node, gpu_instance_id) that this chart cannot add (it has no
+      # metricRelabelings). Two ServiceMonitors on the same Service would scrape every DCGM series twice. Apply gpu-dcgm first, then set this.
+      serviceMonitor:
+        enabled: false
