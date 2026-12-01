@@ -160,9 +160,11 @@ func TestPreserveExistingSkipsOnlyTheListedVariants(t *testing.T) {
 // mode, with a starlark mutator that forces driver, toolkit, device plugin, MIG manager and DCGM off; every
 // other variant and Standard mode are untouched.
 func TestPreserveExistingGPUOperatorGetsTheSafeValuesFunction(t *testing.T) {
-	in := []packageVariantSpec{{name: "keycloak-variant"}, {name: "gpu-operator-variant", mutators: []interface{}{"existing"}}}
+	node := safeNode("n")
+	node.Spec.ClusterName = "hallym-dgx"
+	in := []packageVariantSpec{{name: "keycloak-variant"}, {name: "gpu-operator-variant-hallym-dgx", mutators: []interface{}{"existing"}}}
 
-	out := withSafeGPUOperator(safeNode("n"), in)
+	out := withSafeGPUOperator(node, in)
 	if len(out[0].mutators) != 0 {
 		t.Error("only the GPU operator variant may get the function")
 	}
@@ -184,6 +186,7 @@ func TestPreserveExistingGPUOperatorGetsTheSafeValuesFunction(t *testing.T) {
 	}
 
 	std := safeNode("n")
+	std.Spec.ClusterName = "hallym-dgx"
 	std.Spec.Safety = &infrav1.SafetyConfig{Mode: safety.ModeStandard}
 	if got := withSafeGPUOperator(std, in); len(got[1].mutators) != 1 {
 		t.Error("Standard mode must leave the GPU operator variant alone")
@@ -194,8 +197,9 @@ func TestPreserveExistingGPUOperatorGetsTheSafeValuesFunction(t *testing.T) {
 func TestPreserveExistingVGPUPluginIsLimitedToTheAllowList(t *testing.T) {
 	const gpu = "GPU-0c8e5309-4b52-2265-d5b9-e25a88c326f6"
 	n := safeNode("n")
+	n.Spec.ClusterName = "hallym-dgx"
 	n.Spec.Safety.GPUAllowList = []string{gpu}
-	in := []packageVariantSpec{{name: "volcano-variant"}, {name: "volcano-vgpu-device-plugin-variant"}}
+	in := []packageVariantSpec{{name: "volcano-variant"}, {name: "volcano-vgpu-device-plugin-variant-hallym-dgx"}}
 
 	out := withSafeVGPUPlugin(n, in)
 	if len(out[0].mutators) != 0 {
@@ -226,6 +230,7 @@ func TestPreserveExistingVGPUPluginIsLimitedToTheAllowList(t *testing.T) {
 	}
 
 	std := safeNode("n")
+	std.Spec.ClusterName = "hallym-dgx"
 	std.Spec.Safety = &infrav1.SafetyConfig{Mode: safety.ModeStandard, GPUAllowList: []string{gpu}}
 	if got := withSafeVGPUPlugin(std, in); len(got[1].mutators) != 0 {
 		t.Error("Standard mode must leave the vGPU plugin alone")

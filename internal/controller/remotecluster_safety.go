@@ -152,7 +152,7 @@ func withSafeGPUOperator(c *infrav1.RemoteCluster, in []packageVariantSpec) []pa
 	out := make([]packageVariantSpec, len(in))
 	copy(out, in)
 	for i := range out {
-		if out[i].name != safety.GPUOperatorVariant {
+		if out[i].name != safety.GPUOperatorVariant && out[i].name != safety.GPUOperatorVariant+"-"+c.Spec.ClusterName {
 			continue
 		}
 		out[i].mutators = append(append([]interface{}{}, out[i].mutators...), map[string]interface{}{
@@ -180,7 +180,7 @@ func withSafeVGPUPlugin(c *infrav1.RemoteCluster, in []packageVariantSpec) []pac
 	out := make([]packageVariantSpec, len(in))
 	copy(out, in)
 	for i := range out {
-		if out[i].name != safety.VGPUPluginVariant {
+		if out[i].name != safety.VGPUPluginVariant && out[i].name != safety.VGPUPluginVariant+"-"+c.Spec.ClusterName {
 			continue
 		}
 		out[i].mutators = append(append([]interface{}{}, out[i].mutators...), map[string]interface{}{
