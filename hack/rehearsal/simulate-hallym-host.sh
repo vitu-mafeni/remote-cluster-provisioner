@@ -65,6 +65,19 @@ CONTAINERS=(airlabuniversity1-gpu airlabuniversity-gpu yoko-gpu ykh1030-gpu sopo
 # guards
 # ---------------------------------------------------------------------------------------------
 guard_gpus() {
+  if [ "${SIM_REAL_GPUS:-auto}" = eight ]; then
+    local uuid_list compute_apps capabilities mig_modes
+    uuid_list=$(/usr/bin/nvidia-smi --query-gpu=uuid --format=csv,noheader) || die "a working NVIDIA driver is required"
+    [ "$(printf '%s\n' "$uuid_list" | sort -u | wc -l)" -eq 8 ] || die "expected exactly eight physical GPUs"
+    compute_apps=$(/usr/bin/nvidia-smi --query-compute-apps=pid --format=csv,noheader)
+    [ -z "$compute_apps" ] || die "this rehearsal needs an idle GPU host"
+    capabilities=$(/usr/bin/nvidia-smi --query-gpu=compute_cap --format=csv,noheader)
+    awk '$0 !~ /^[0-9]+\.[0-9]+$/ || $0 + 0 < 7.5 {exit 1}' <<< "$capabilities" ||
+      die "all GPUs must support CUDA compute capability 7.5 or newer"
+    mig_modes=$(/usr/bin/nvidia-smi --query-gpu=mig.mode.current --format=csv,noheader)
+    ! grep -Fx 'Enabled' <<< "$mig_modes" >/dev/null || die "disable MIG before this rehearsal"
+    return
+  fi
   # Real GPUs are welcome (hybrid mode: they play the idle GPUs the platform may use, the busy ones are
   # imitated) as long as nobody is using them. A re-run finds our own wrapper, which is fine.
   if command -v nvidia-smi >/dev/null 2>&1 && ! grep -q 'CNLAB-SIM' "$(command -v nvidia-smi)" 2>/dev/null; then
@@ -86,6 +99,12 @@ guard_disposable() {
     [ -n "$v" ] && [ "$v" != none ] || die "this is not a virtual machine (systemd-detect-virt: ${v:-none}); refusing"
   fi
   [ ! -e /etc/dgx-release ] || die "/etc/dgx-release exists: this is a DGX; refusing"
+  if [ "${SIM_REAL_GPUS:-auto}" = eight ]; then
+    ( . /etc/os-release; [ "$ID" = ubuntu ] && [ "$VERSION_ID" = 22.04 ] ) ||
+      die "eight-GPU setup requires Ubuntu 22.04"
+    ! grep -q 'CNLAB-SIM' /usr/local/bin/nvidia-smi 2>/dev/null ||
+      die "remove the old simulated nvidia-smi by rebuilding this disposable VM"
+  fi
   guard_gpus
   for u in kubelet crio k3s rke2-server; do
     ! systemctl is-active --quiet "$u" 2>/dev/null || die "$u is running; refusing"
@@ -150,7 +169,7 @@ created() { mkdir -p "$STATE"; printf '%s\n' "$*" >> "$STATE/created"; }
 
 fake_nvidia() {
   say "NVIDIA stack: toolkit directory, CDI spec, nvidia-smi (merged with the real GPUs if there are any), fabricmanager/dcgm/persistenced units"
-  local real="" n u
+  local real="" n
   if command -v nvidia-smi >/dev/null 2>&1; then
     if grep -q 'CNLAB-SIM' "$(command -v nvidia-smi)" 2>/dev/null; then real=$(cat "$STATE/real_smi" 2>/dev/null || true); else real=$(command -v nvidia-smi); fi
   fi
@@ -184,6 +203,11 @@ EOF
   write_gpu_state
   write_nvidia_smi_stub "$NVIDIA_SMI"
   created file "$NVIDIA_SMI"
+  fake_nvidia_services
+}
+
+fake_nvidia_services() {
+  local u
   for u in nvidia-fabricmanager nvidia-dcgm nvidia-persistenced; do
     if unit_exists "$u.service"; then say "$u.service already exists on this machine: left as it is"; continue; fi
     cat > "/etc/systemd/system/$u.service" <<EOF
@@ -199,6 +223,67 @@ EOF
     systemctl daemon-reload
     systemctl enable --now "$u" >/dev/null 2>&1
   done
+}
+
+setup_real_nvidia() {
+  say "installing the real NVIDIA Container Toolkit and creating CDI devices"
+  if [ ! -x /usr/bin/nvidia-ctk ] || [ ! -x /usr/bin/nvidia-container-runtime ]; then
+    install -d -m 0755 /etc/apt/keyrings
+    curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey |
+      gpg --batch --yes --dearmor -o /etc/apt/keyrings/nvidia-container-toolkit.gpg
+    curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list |
+      sed 's|^deb https://|deb [signed-by=/etc/apt/keyrings/nvidia-container-toolkit.gpg] https://|'         > /etc/apt/sources.list.d/nvidia-container-toolkit.list
+    apt-get update -qq
+    apt-get install -y -qq nvidia-container-toolkit >/dev/null
+  fi
+
+  local toolkit=/usr/local/nvidia/toolkit runtime mode config
+  install -d -m 0755 "$toolkit" /etc/cdi /var/run/cdi
+  for runtime in nvidia-ctk nvidia-cdi-hook; do
+    [ -x "/usr/bin/$runtime" ] || die "NVIDIA Container Toolkit is missing /usr/bin/$runtime"
+    ln -sfn "/usr/bin/$runtime" "$toolkit/$runtime"
+    created file "$toolkit/$runtime"
+  done
+  for mode in cdi legacy; do
+    config="$toolkit/config-$mode.toml"
+    if [ -r /etc/nvidia-container-runtime/config.toml ]; then
+      cp /etc/nvidia-container-runtime/config.toml "$config"
+    else
+      : > "$config"
+    fi
+    /usr/bin/nvidia-ctk config --config-file="$config" --in-place       --set "nvidia-container-runtime.mode=$mode"       --set 'nvidia-container-runtime.modes.cdi.default-kind=management.nvidia.com/gpu'
+    printf '#!/bin/sh
+export NVIDIA_CTK_CONFIG_FILE_PATH="%s"
+exec /usr/bin/nvidia-container-runtime "$@"
+'       "$config" > "$toolkit/nvidia-container-runtime.$mode"
+    chmod 0755 "$toolkit/nvidia-container-runtime.$mode"
+    created file "$config"
+    created file "$toolkit/nvidia-container-runtime.$mode"
+  done
+  ln -sfn nvidia-container-runtime.cdi "$toolkit/nvidia-container-runtime"
+  created file "$toolkit/nvidia-container-runtime"
+
+  # A single persistent spec avoids the packaged refresh service publishing the same names.
+  if unit_exists nvidia-cdi-refresh.path; then systemctl disable --now nvidia-cdi-refresh.path; fi
+  if unit_exists nvidia-cdi-refresh.service; then systemctl stop nvidia-cdi-refresh.service; fi
+  if [ -e /var/run/cdi/nvidia.yaml ]; then mv /var/run/cdi/nvidia.yaml "$STATE/backup/automatic-nvidia.yaml"; fi
+  PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/nvidia-ctk cdi generate \
+    --device-name-strategy=uuid --output=/etc/cdi/nvidia.yaml
+  created file /etc/cdi/nvidia.yaml
+  grep -Eq '^[[:space:]]+containerPath: /usr/bin/nvidia-smi$' /etc/cdi/nvidia.yaml ||
+    die "the generated CDI spec is missing the real nvidia-smi mount"
+  sed 's|^kind: nvidia.com/gpu$|kind: management.nvidia.com/gpu|' /etc/cdi/nvidia.yaml > /etc/cdi/hallym-management.yaml
+  created file /etc/cdi/hallym-management.yaml
+  local devices uuid gpu_uuids
+  devices=$(/usr/bin/nvidia-ctk cdi list)
+  grep -Fx 'management.nvidia.com/gpu=all' <<< "$devices" >/dev/null ||
+    die "the management CDI alias was not published"
+  gpu_uuids=$(/usr/bin/nvidia-smi --query-gpu=uuid --format=csv,noheader)
+  while IFS= read -r uuid; do
+    grep -Fx "nvidia.com/gpu=$uuid" <<< "$devices" >/dev/null ||
+      die "CDI did not publish the workload device for $uuid"
+  done <<< "$gpu_uuids"
+  fake_nvidia_services
 }
 
 write_gpu_state() {
@@ -470,7 +555,7 @@ backup_state() {
   [ ! -e "$b/done" ] || return 0
   say "backing up what the setup changes in $b"
   mkdir -p "$b"
-  tar -C / -czf "$b/etc.tgz" --ignore-failed-read etc/ufw etc/default/ufw etc/docker etc/ssh etc/fstab etc/hosts etc/hostname etc/containerd 2>/dev/null || true
+  tar -C / -czf "$b/etc.tgz" --ignore-failed-read etc/ufw etc/default/ufw etc/docker etc/ssh etc/fstab etc/hosts etc/hostname etc/containerd etc/cdi etc/nvidia-container-runtime usr/local/nvidia/toolkit 2>/dev/null || true
   iptables-save > "$b/iptables.rules" 2>/dev/null || true
   ufw status verbose > "$b/ufw.status" 2>/dev/null || true
   hostname > "$b/hostname"
@@ -527,12 +612,15 @@ cmd_restore() {
 
 cmd_setup() {
   guard_disposable
+  if [ "${SIM_REAL_GPUS:-auto}" = eight ]; then
+    [ ! -e "$STATE/backup/done" ] || die "use a fresh disposable VM for eight-GPU setup"
+  fi
   mkdir -p "$STATE"
   backup_state
   install_packages
   fake_identity
   fake_raid
-  fake_nvidia
+  if [ "${SIM_REAL_GPUS:-auto}" = eight ]; then setup_real_nvidia; else fake_nvidia; fi
   fake_listeners
   fake_docker
   fake_firewall
@@ -542,8 +630,10 @@ cmd_setup() {
   fake_kernel_state
   touch "$STATE/IS_SIMULATION"
   say "setup complete"
-  cmd_report
-  say "next: sudo $0 snapshot"
+  if [ "${SIM_REAL_GPUS:-auto}" != eight ]; then
+    cmd_report
+    say "next: sudo $0 snapshot"
+  fi
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -753,6 +843,7 @@ cmd_teardown() {
 
 case "${1:-}" in
   setup) cmd_setup ;;
+  check-setup) guard_disposable ;;
   check-gpus) guard_gpus ;; # read-only preflight before the front end cleans node software
   snapshot) cmd_snapshot ;;
   verify) cmd_verify ;;

@@ -151,58 +151,43 @@ reconfigures ufw and sshd); all UUIDs, addresses and names are fake.
 
 ## Eight physical GPUs: five research jobs, three platform GPUs
 
-Run this once on a dedicated, idle eight-GPU rehearsal worker. It requires a
-working NVIDIA driver, Docker GPU runtime, eight physical cards with MIG
-disabled, passwordless sudo, and `jq`. The workload uses CUDA 12.4 and requires
-compute capability 7.5 or newer. Use `ssh -x` to avoid X11 listeners in host
-preservation snapshots. Use the real GPU inventory and CDI spec for this run.
+### Prepare the host with one command
 
-On the worker itself, `rehearse.sh real-gpu` runs the host stages directly.
-It needs no `--target` or SSH key. The older `rehearse.sh all` drives a separate
-simulator workflow and is not used for eight real GPUs. To reserve indices
-0–4 for research, use:
+Use a fresh, disposable Ubuntu 22.04 VM with eight idle physical GPUs and a
+working NVIDIA driver. The cards must have MIG disabled and support compute
+capability 7.5 or newer. Connect with `ssh -x` and run on the worker itself:
 
 ```bash
-./hack/rehearsal/rehearse.sh real-gpu inventory
-./hack/rehearsal/rehearse.sh real-gpu start --indices 0 1 2 3 4
+./hack/rehearsal/rehearse.sh real-gpu setup
 ```
 
-The script resolves the indices to stable UUIDs before starting the jobs.
-Use the remaining UUIDs in `allowed.txt` for platform scheduling. If the
-worker can access the rehearsal Kubernetes API, it can also run
-`rehearse.sh real-gpu-cluster` with the same explicit context and arguments
-used below.
+Confirm the hostname when prompted. The command installs Docker and the real
+NVIDIA Container Toolkit, prepares the Hallym-style ufw, SSH, storage, user and
+Docker fixtures, and publishes real workload and management CDI names. It starts
+one CUDA research container on each of indices 0–4, waits for their heartbeats,
+and takes the preservation baseline. The job containers run for up to 24 hours.
+GPU indices 5–7 are recorded by UUID in
+`$HOME/.local/state/hallym-real-gpu/allowed.txt`. Use
+`rehearse.sh real-gpu verify` to compare with the baseline.
 
-### Start and baseline the five research jobs
+Deploy only on a disposable worker: setup resets its firewall, restarts Docker,
+and removes preinstalled Kubernetes node software. This mode retains the real
+`nvidia-smi` and real CUDA workloads. The synthetic host listeners and NVIDIA
+service stand-ins mirror the audit where the corresponding services are absent.
+The simulated k3s `kubectl` is included for the expected preflight block. To
+clear it after testing the block, rename `/usr/local/bin/kubectl` on the worker.
 
-1. On the worker, list the eight GPU UUIDs. Choose five explicitly and start
-   the Docker workloads. If Docker's UUID-capable NVIDIA runtime uses a custom
-   name, set `HALLYM_DOCKER_GPU_RUNTIME` to that name before starting.
+For a host prepared separately, `rehearse.sh real-gpu inventory`,
+`rehearse.sh real-gpu start --indices 0 1 2 3 4`, and
+`rehearse.sh real-gpu snapshot` remain available. In that workflow, prepare the
+real workload CDI spec and management alias before taking the baseline.
 
-   ```bash
-   host_check=./hack/rehearsal/hallym-real-gpu-host.sh
-   "$host_check" inventory
-   "$host_check" start GPU-UUID1 GPU-UUID2 GPU-UUID3 GPU-UUID4 GPU-UUID5
-   STATE="$HOME/.local/state/hallym-real-gpu"
-   cat "$STATE/research.txt" "$STATE/allowed.txt"
-   ```
+On the worker, set these variables for the runbook:
 
-   Startup waits for real CUDA heartbeats on all five cards. On failure it
-   removes only the containers created by that attempt and retains diagnostics.
-   The jobs run for up to 24 hours. Keep them running through the preservation
-   checks.
-
-2. Prepare the pilot worker's real `/etc/cdi/nvidia.yaml` using a system PATH
-   that resolves `/usr/bin/nvidia-smi`. Publish the management CDI alias with
-   the pilot GitOps repo's `scripts/prepare-gpu-operator-cdi.sh`. Do this before
-   the baseline so Argo CD's PreSync Job can reuse an identical spec. Confirm
-   `nvidia-ctk cdi list` contains every selected workload device and
-   `management.nvidia.com/gpu=all`. Complete any intentional firewall or host
-   preparation before taking the baseline.
-
-   ```bash
-   "$host_check" snapshot
-   ```
+```bash
+host_check=./hack/rehearsal/hallym-real-gpu-host.sh
+STATE="${HALLYM_GPU_STATE:-"$HOME/.local/state/hallym-real-gpu"}"
+```
 
 ### Join and enable Volcano for three GPUs
 

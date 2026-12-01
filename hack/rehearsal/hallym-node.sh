@@ -6,6 +6,7 @@
 #
 #   ./hallym-node.sh check                     what the VM is and whether it can play the host
 #   ./hallym-node.sh setup                     RECONFIGURES the VM (ufw, Docker, sshd, users, a loop-mounted /raid/workspace)
+#   ./hallym-node.sh setup --real-eight        configure an idle, disposable VM and start five real GPU jobs
 #   ./hallym-node.sh snapshot                  take the baseline again (after you changed the VM on purpose)
 #   ./hallym-node.sh verify                    exit 0 = nothing of the host changed since the baseline
 #   ./hallym-node.sh report                    what the VM imitates, the expected preflight, next steps
@@ -30,7 +31,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SIM=simulate-hallym-host.sh
 CONFIRM=this-is-a-disposable-vm
-TARGET="" KEY="" PORT=22 YES=0 CMD=""
+TARGET="" KEY="" PORT=22 YES=0 REAL_EIGHT=0 CMD=""
 
 say() { printf '\n==> %s\n' "$*"; }
 note() { printf '    %s\n' "$*"; }
@@ -43,11 +44,17 @@ while [ $# -gt 0 ]; do
     --ssh-key) KEY="${2:?}"; shift 2;;
     --ssh-port) PORT="${2:?}"; shift 2;;
     --yes) YES=1; shift;;
+    --real-eight) REAL_EIGHT=1; shift;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0;;
     *) die "unknown argument $1 (try --help)";;
   esac
 done
 [ -n "$CMD" ] || die "a command is required: check | setup | snapshot | verify | report | restore (try --help)"
+
+if [ "$REAL_EIGHT" = 1 ]; then
+  [ -z "$TARGET" ] || die "--real-eight runs locally on the disposable VM"
+  case "$CMD" in setup|verify) ;; *) die "--real-eight is supported with setup or verify" ;; esac
+fi
 
 # ---------------------------------------------------------------------------------------------
 # remote mode: copy both scripts to the VM and run this one there
@@ -73,7 +80,11 @@ fi
 # local mode (on the VM)
 # ---------------------------------------------------------------------------------------------
 [ -r "$HERE/$SIM" ] || die "$SIM is not next to this script ($HERE)"
-sim() { sudo env CNLAB_SIM_CONFIRM="$CONFIRM" SIM_ALLOW_BARE_METAL=1 SIM_KEEP_HOSTNAME=1 bash "$HERE/$SIM" "$@"; }
+sim() {
+  local mode=auto allow_bare=1
+  if [ "$REAL_EIGHT" = 1 ]; then mode=eight; allow_bare=0; fi
+  sudo -n env CNLAB_SIM_CONFIRM="$CONFIRM" SIM_ALLOW_BARE_METAL="$allow_bare"     SIM_KEEP_HOSTNAME=1 SIM_REAL_GPUS="$mode" bash "$HERE/$SIM" "$@"
+}
 need_sudo() { sudo -n true 2>/dev/null || die "passwordless sudo is required (the operator runs sudo without a password too)"; }
 
 confirm() { # $1 = what is about to happen
@@ -133,21 +144,44 @@ cmd_setup() {
   if systemctl is-active kubelet k3s rke2-server 2>/dev/null | grep -qx active || [ -e /etc/kubernetes/admin.conf ]; then
     die "this VM runs Kubernetes; refusing"
   fi
-  sim check-gpus
-  confirm "setup RECONFIGURES $(hostname): ufw (reset to the Hallym rules), Docker (daemon.json, restart), sshd (extra port 20040), timezone, 11 user accounts, a loop-mounted /raid/workspace, fake NVIDIA services and 6 job containers. Everything is backed up first and \`restore\` undoes it as far as it can."
+  if [ "$REAL_EIGHT" = 1 ]; then
+    [ ! -e "${HALLYM_GPU_STATE:-"$HOME/.local/state/hallym-real-gpu"}" ] ||
+      die "an eight-GPU rehearsal state already exists"
+    sudo -n test ! -e /var/lib/cnlab-sim/backup/done ||
+      die "this VM has already been configured for a rehearsal; use a fresh disposable VM"
+    sim check-setup
+    confirm "Eight-GPU setup will reconfigure Docker, ufw, sshd, user accounts, storage and NVIDIA runtime settings on $(hostname), then start five CUDA jobs."
+    # The hostname was confirmed above. Avoid a second prompt during this mode's
+    # cleanup of preinstalled node packages.
+    YES=1
+  else
+    sim check-gpus
+    confirm "setup RECONFIGURES $(hostname): ufw (reset to the Hallym rules), Docker (daemon.json, restart), sshd (extra port 20040), timezone, 11 user accounts, a loop-mounted /raid/workspace, fake NVIDIA services and 6 job containers. Everything is backed up first and \`restore\` undoes it as far as it can."
+  fi
   clean_node_software
   say "running the simulation"
-  sim setup 2>&1 | tail -30
-  say "taking the baseline"
-  sim snapshot
-  note "next: ./hallym-node.sh report   (what it imitates, the expected preflight and how to install on it)"
+  if [ "$REAL_EIGHT" = 1 ]; then
+    sim setup
+    HALLYM_DOCKER_GPU_RUNTIME=nvidia-legacy "$HERE/hallym-real-gpu-host.sh" start --indices 0 1 2 3 4
+    say "taking the eight-GPU preservation baseline"
+    "$HERE/hallym-real-gpu-host.sh" snapshot
+    note "Use allowed.txt for spec.safety.gpuAllowList. Join the worker and verify before enabling Volcano."
+  else
+    sim setup 2>&1 | tail -30
+    say "taking the baseline"
+    sim snapshot
+    note "next: ./hallym-node.sh report   (what it imitates, the expected preflight and how to install on it)"
+  fi
 }
 
 case "$CMD" in
   check) cmd_check;;
   setup) cmd_setup;;
   snapshot) need_sudo; sim snapshot;;
-  verify) need_sudo; sim verify;;
+  verify)
+    need_sudo
+    if [ "$REAL_EIGHT" = 1 ]; then "$HERE/hallym-real-gpu-host.sh" verify; else sim verify; fi
+    ;;
   report) need_sudo; sim report;;
   restore) need_sudo; confirm "restore undoes the simulation (ufw, Docker, sshd, users, hostname, fstab)."; sim restore;;
 esac

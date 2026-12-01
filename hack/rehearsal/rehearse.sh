@@ -44,7 +44,11 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 case ${1:-} in
-  real-gpu) shift; exec "$HERE/hallym-real-gpu-host.sh" "$@" ;;
+  real-gpu)
+    shift
+    if [ "${1:-}" = setup ]; then shift; exec "$HERE/hallym-node.sh" setup --real-eight "$@"; fi
+    exec "$HERE/hallym-real-gpu-host.sh" "$@"
+    ;;
   real-gpu-cluster) shift; exec "$HERE/hallym-real-gpu-cluster.sh" "$@" ;;
 esac
 REPO="$(cd "$HERE/../.." && pwd)"
