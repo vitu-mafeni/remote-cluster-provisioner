@@ -169,15 +169,15 @@ case ${1:-} in
     if sudo -n test -e "$cdi"; then
       [[ ${2:-} != --after-teardown ]] || fail "Volcano CDI file remains after teardown: $cdi"
       devices=$(sudo -n jq -er '.devices[].name' "$cdi" | sort)
-      diff -u "$state/allowed.txt" <<< "$devices"
+      diff -u "$state/allowed.txt" - <<< "$devices"
     fi
     diff -u "$state/inventory.txt" <(inventory)
     current=$(identities "${names[@]}")
-    diff -u "$state/baseline.ids" <<< "$current"
+    diff -u "$state/baseline.ids" - <<< "$current"
     current=$(services)
-    diff -u "$state/baseline.services" <<< "$current"
+    diff -u "$state/baseline.services" - <<< "$current"
     current=$(protected_files)
-    diff -u "$state/baseline.files" <<< "$current"
+    diff -u "$state/baseline.files" - <<< "$current"
     firewall_rules > "$state/current.firewall"
     diff -u "$state/baseline.firewall" "$state/current.firewall"
     now=$(date +%s)
