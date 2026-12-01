@@ -148,3 +148,167 @@ the real GPUs), there is no NVSwitch/Fabric Manager behaviour and no InfiniBand,
 quota-api, ...) are **not** installed by this rehearsal; it covers the host-side install, the cluster base and the
 PackageVariant selection. The first run of `setup` on a real server may need small fixes (it installs packages and
 reconfigures ufw and sshd); all UUIDs, addresses and names are fake.
+
+## Eight physical GPUs: five research jobs, three platform GPUs
+
+Run this once on a dedicated, idle eight-GPU rehearsal worker. It requires a
+working NVIDIA driver, Docker GPU runtime, eight physical cards with MIG
+disabled, passwordless sudo, and `jq`. The workload uses CUDA 12.4 and requires
+compute capability 7.5 or newer. Use `ssh -x` to avoid X11 listeners in host
+preservation snapshots. Use the real GPU inventory and CDI spec for this run.
+
+### Start and baseline the five research jobs
+
+1. On the worker, list the eight GPU UUIDs. Choose five explicitly and start
+   the Docker workloads. If Docker's UUID-capable NVIDIA runtime uses a custom
+   name, set `HALLYM_DOCKER_GPU_RUNTIME` to that name before starting.
+
+   ```bash
+   host_check=./hack/rehearsal/hallym-real-gpu-host.sh
+   "$host_check" inventory
+   "$host_check" start GPU-UUID1 GPU-UUID2 GPU-UUID3 GPU-UUID4 GPU-UUID5
+   STATE="$HOME/.local/state/hallym-real-gpu"
+   cat "$STATE/research.txt" "$STATE/allowed.txt"
+   ```
+
+   Startup waits for real CUDA heartbeats on all five cards. On failure it
+   removes only the containers created by that attempt and retains diagnostics.
+   The jobs run for up to 24 hours. Keep them running through the preservation
+   checks.
+
+2. Prepare the pilot worker's real `/etc/cdi/nvidia.yaml` using a system PATH
+   that resolves `/usr/bin/nvidia-smi`. Publish the management CDI alias with
+   the pilot GitOps repo's `scripts/prepare-gpu-operator-cdi.sh`. Do this before
+   the baseline so Argo CD's PreSync Job can reuse an identical spec. Confirm
+   `nvidia-ctk cdi list` contains every selected workload device and
+   `management.nvidia.com/gpu=all`. Complete any intentional firewall or host
+   preparation before taking the baseline.
+
+   ```bash
+   "$host_check" snapshot
+   ```
+
+### Join and enable Volcano for three GPUs
+
+From the operator workstation, set the two Kubernetes contexts, the worker
+name, and the path to the prepared worker manifest:
+
+```bash
+MANAGEMENT_CONTEXT='<management-kube-context>'
+CONTEXT='<rehearsal-kube-context>'
+WORKER='<worker-node-name>'
+WORKER_MANIFEST='<worker-remotecluster.yaml>'
+```
+
+3. From the management cluster, join the worker using `PreserveExisting` and
+   set `spec.safety.gpuAllowList` to the three UUIDs in `allowed.txt`. Keep the
+   Volcano scheduling gate absent. Run `"$host_check" verify` on the worker
+   after the join. Apply the worker manifest from the management context and
+   wait for the worker to be ready in the rehearsal context:
+
+   ```bash
+   kubectl --context "$MANAGEMENT_CONTEXT" apply -f "$WORKER_MANIFEST"
+   kubectl --context "$CONTEXT" wait --for=condition=Ready "node/$WORKER" --timeout=10m
+   ```
+
+   Investigate any preservation diff before continuing.
+
+4. In the pilot GitOps repo, update the worker-specific manifests:
+
+   | File | Value |
+   | --- | --- |
+   | `gpu-operator/prepare-management-cdi.yaml` | Set the PreSync Job's hostname selector to this worker. |
+   | `volcano-vgpu-device-plugin/values.yaml` | Set the DaemonSet hostname selector to the worker's `kubernetes.io/hostname` label. Set `nodeConfig.configs[].name` to the Kubernetes node name and `filterdevices.uuid` to the five UUIDs in `research.txt`. Keep `cdi-cri`. |
+   | `volcano-vgpu-device-plugin/helmrelease.yaml` | For both plugin containers, keep `privileged: false` and set `NVIDIA_VISIBLE_DEVICES` to the three explicit CDI names. Keep the system-only PATH on the plugin container. |
+
+   Generate the exact comma-separated value for both containers:
+
+   ```bash
+   sed 's|^|nvidia.com/gpu=|' "$STATE/allowed.txt" | paste -sd, -
+   ```
+
+   Run a full Argo CD sync on the rehearsal application. Wait for the GPU
+   Operator validator, GPU feature discovery, and DCGM exporter to become
+   ready. Keep the Operator's driver, toolkit, and device plugin disabled.
+   The management CDI device stays available to trusted monitoring pods.
+
+5. Use a kubeconfig for the rehearsal cluster. Copy `inventory.txt`,
+   `research.txt`, and `allowed.txt` from the worker if running elsewhere.
+   Set `INVENTORY_DIR` to that local folder and `WORKER_STATE_DIR` to the actual
+   absolute state path on the worker. The test Pod mounts the compiled
+   CUDA workload from that remote path.
+
+   ```bash
+   cluster_check=./hack/rehearsal/hallym-real-gpu-cluster.sh
+   INVENTORY_DIR='<local-directory-with-inventory-files>'
+   WORKER_STATE_DIR='<absolute-state-directory-on-worker>'
+   GATE=infra.dcn.ssu.ac.kr/cdi-allocation-test
+   "$cluster_check" --check-config "$CONTEXT" "$WORKER" "$INVENTORY_DIR" "$WORKER_STATE_DIR"
+   kubectl --context "$CONTEXT" label node "$WORKER" "$GATE=on" --overwrite
+   "$cluster_check" "$CONTEXT" "$WORKER" "$INVENTORY_DIR" "$WORKER_STATE_DIR"
+   ```
+
+   Run `"$host_check" verify` again on the worker. The cluster test must show
+   CUDA running on exactly three cards, rejection of a four-card request, and
+   DCGM utilization series for all eight. If it fails, remove the scheduling
+   gate and diagnose the failure before admitting workloads.
+
+### Complete the rehearsal teardown
+
+6. Wait for platform GPU pods to finish, remove the scheduling gate, and
+   verify the Volcano DaemonSet has no pod on the worker. Follow the normal
+   rehearsal teardown. If the plugin leaves its generated CDI file behind,
+   archive and remove **only** that file after all platform GPU pods and the
+   plugin have stopped. Then verify while the five research jobs still run:
+
+   ```bash
+   "$host_check" verify --after-teardown
+   ```
+
+   Preserve the original baseline and logs. Stop the five synthetic jobs
+   with `"$host_check" stop` when the rehearsal is finished. For an all-GPU
+   handover without tearing down Kubernetes, follow the next section instead.
+
+### Hand all eight GPUs to Volcano after research finishes
+
+1. Wait for the research owner to confirm training is complete and the jobs
+   have exited. For the synthetic rehearsal only, use `"$host_check" stop`
+   after the final continuity check. Run `"$host_check" check-idle` as a
+   second check. Finish or move any existing platform GPU jobs before
+   changing the plugin configuration.
+2. Remove the scheduling gate:
+
+   ```bash
+   kubectl --context "$CONTEXT" label node "$WORKER" "$GATE-"
+   kubectl --context "$CONTEXT" -n kube-system get ds volcano-device-plugin
+   ```
+
+   Wait until its desired and current counts are both zero. Keep the gate
+   absent while editing and syncing the new configuration.
+3. Record all eight UUIDs from `inventory.txt` as the approved inventory.
+   Update the management-side `spec.safety.gpuAllowList` if that resource
+   remains the authoritative input for future reconciles. Review the live
+   node's allow-list metadata after the change. In GitOps, change the worker's
+   `filterdevices.uuid` to `[]` and replace both containers'
+   `NVIDIA_VISIBLE_DEVICES` values with all eight **explicit** CDI names:
+
+   ```bash
+   sed 's|^|nvidia.com/gpu=|' "$INVENTORY_DIR/inventory.txt" | paste -sd, -
+   ```
+
+   Keep the hostname gate, unprivileged containers, and CRI-native CDI
+   strategy. DCGM already collects from all eight and needs no change. Full
+   sync the rehearsal application with the scheduling gate still absent.
+
+4. Check the synced manifest, re-enable the gate, then test the handover:
+
+   ```bash
+   "$cluster_check" --check-config --all-gpus "$CONTEXT" "$WORKER" "$INVENTORY_DIR" "$WORKER_STATE_DIR"
+   kubectl --context "$CONTEXT" label node "$WORKER" "$GATE=on" --overwrite
+   "$cluster_check" --all-gpus "$CONTEXT" "$WORKER" "$INVENTORY_DIR" "$WORKER_STATE_DIR"
+   ```
+
+   The handover passes when CUDA runs on exactly the eight cards, Volcano
+   rejects a nine-card request, and DCGM still reports all eight. If any check
+   fails, remove the gate and restore the last known configuration before
+   enabling it again.
