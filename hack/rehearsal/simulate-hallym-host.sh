@@ -64,14 +64,7 @@ CONTAINERS=(airlabuniversity1-gpu airlabuniversity-gpu yoko-gpu ykh1030-gpu sopo
 # ---------------------------------------------------------------------------------------------
 # guards
 # ---------------------------------------------------------------------------------------------
-guard_disposable() {
-  [ "$(id -u)" = 0 ] || die "run as root (sudo)" # SIM_TEST never relaxes the guard of setup/teardown
-  [ "${CNLAB_SIM_CONFIRM:-}" = "$CONFIRM_VALUE" ] || die "set CNLAB_SIM_CONFIRM=$CONFIRM_VALUE to confirm that this machine is a disposable VM"
-  if [ "${SIM_ALLOW_BARE_METAL:-0}" != 1 ]; then
-    v=$(systemd-detect-virt 2>/dev/null || true)
-    [ -n "$v" ] && [ "$v" != none ] || die "this is not a virtual machine (systemd-detect-virt: ${v:-none}); refusing"
-  fi
-  [ ! -e /etc/dgx-release ] || die "/etc/dgx-release exists: this is a DGX; refusing"
+guard_gpus() {
   # Real GPUs are welcome (hybrid mode: they play the idle GPUs the platform may use, the busy ones are
   # imitated) as long as nobody is using them. A re-run finds our own wrapper, which is fine.
   if command -v nvidia-smi >/dev/null 2>&1 && ! grep -q 'CNLAB-SIM' "$(command -v nvidia-smi)" 2>/dev/null; then
@@ -83,6 +76,17 @@ guard_disposable() {
     busy=$("$real" --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c . || true)
     [ "$busy" -eq 0 ] || [ "${SIM_ALLOW_BUSY_REAL:-0}" = 1 ] || die "the real GPUs are in use ($busy compute process(es)); refusing (SIM_ALLOW_BUSY_REAL=1 overrides)"
   fi
+}
+
+guard_disposable() {
+  [ "$(id -u)" = 0 ] || die "run as root (sudo)" # SIM_TEST never relaxes the guard of setup/teardown
+  [ "${CNLAB_SIM_CONFIRM:-}" = "$CONFIRM_VALUE" ] || die "set CNLAB_SIM_CONFIRM=$CONFIRM_VALUE to confirm that this machine is a disposable VM"
+  if [ "${SIM_ALLOW_BARE_METAL:-0}" != 1 ]; then
+    v=$(systemd-detect-virt 2>/dev/null || true)
+    [ -n "$v" ] && [ "$v" != none ] || die "this is not a virtual machine (systemd-detect-virt: ${v:-none}); refusing"
+  fi
+  [ ! -e /etc/dgx-release ] || die "/etc/dgx-release exists: this is a DGX; refusing"
+  guard_gpus
   for u in kubelet crio k3s rke2-server; do
     ! systemctl is-active --quiet "$u" 2>/dev/null || die "$u is running; refusing"
   done
@@ -701,6 +705,8 @@ cmd_verify() {
 
 # ---------------------------------------------------------------------------------------------
 cmd_report() {
+  local allowlist
+  allowlist=$(awk -F, '$1 == 2 || $1 == 3 {printf "%s%s", separator, $2; separator = ", "}' "$STATE/gpus.csv")
   cat <<EOF
 
 What this VM imitates and what to expect
@@ -725,7 +731,7 @@ Rehearsal
   1. sudo $0 snapshot
   2. From the management cluster apply the RemoteCluster of config/samples/hallym_remotecluster.yaml (docs/hallym-install.md)
      with spec.host = this VM's IP, the SSH credentials of a sudo user, and
-       gpuAllowList: [ $(gpu_uuid 2), $(gpu_uuid 3) ]
+       gpuAllowList: [ $allowlist ]
   3. Watch: kubectl get remotecluster <name> -o jsonpath='{.status.phase}{" "}{.status.message}{"\n"}'
   4. sudo $0 verify          # during and after the install; exit 0 = nothing disturbed
   5. Delete the RemoteCluster, then: sudo $0 verify   (the teardown must leave the host as it was)
@@ -747,6 +753,7 @@ cmd_teardown() {
 
 case "${1:-}" in
   setup) cmd_setup ;;
+  check-gpus) guard_gpus ;; # read-only preflight before the front end cleans node software
   snapshot) cmd_snapshot ;;
   verify) cmd_verify ;;
   report) cmd_report ;;

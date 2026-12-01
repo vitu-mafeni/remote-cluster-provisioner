@@ -99,6 +99,7 @@ cmd_check() {
   if command -v nvidia-smi >/dev/null 2>&1; then
     local real; real=$(sudo nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null | grep -vc '^GPU-00000000-0000-0000-0000-' || true)
     note "real GPUs: $real"
+    [ "$real" -le 3 ] || note "WARNING: setup supports at most three real GPUs. Use a VM with two or three for the GPU rehearsal."
     sudo nvidia-smi --query-gpu=index,name,uuid --format=csv,noheader 2>/dev/null | sed 's/^/      /'
     local busy; busy=$(sudo nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader 2>/dev/null | tr -d " " | grep -v "^GPU-00000000-0000-0000-0000-" | sort -u | wc -l || true)
     [ "${busy:-0}" = 0 ] || note "WARNING: $busy real GPU(s) have compute processes; the platform's allow-list needs idle GPUs"
@@ -132,6 +133,7 @@ cmd_setup() {
   if systemctl is-active kubelet k3s rke2-server 2>/dev/null | grep -qx active || [ -e /etc/kubernetes/admin.conf ]; then
     die "this VM runs Kubernetes; refusing"
   fi
+  sim check-gpus
   confirm "setup RECONFIGURES $(hostname): ufw (reset to the Hallym rules), Docker (daemon.json, restart), sshd (extra port 20040), timezone, 11 user accounts, a loop-mounted /raid/workspace, fake NVIDIA services and 6 job containers. Everything is backed up first and \`restore\` undoes it as far as it can."
   clean_node_software
   say "running the simulation"

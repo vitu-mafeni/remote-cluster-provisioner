@@ -3019,7 +3019,7 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 
 	variants := []packageVariantSpec{
 		{
-			name: "remote-cluster-provisioner-variant",
+			name: "remote-cluster-provisioner-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/remote-cluster-provisioner",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3035,7 +3035,7 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 		},
 
 		{
-			name: "harbor-variant",
+			name: "harbor-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/harbor",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3051,7 +3051,7 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 		},
 
 		{
-			name: "prometheus-stack-variant",
+			name: "prometheus-stack-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/prometheus-stack",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3067,7 +3067,7 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 		},
 
 		{
-			name: "keycloak-variant",
+			name: "keycloak-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/keycloak",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3083,7 +3083,7 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 		},
 
 		{
-			name: "fluidcr-variant",
+			name: "fluidcr-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/fluidcr",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3099,7 +3099,7 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 		},
 
 		{
-			name: "enterprise-gateway-variant",
+			name: "enterprise-gateway-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/enterprise-gateway",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3115,7 +3115,7 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 		},
 
 		{
-			name: "jupyter-hub-variant",
+			name: "jupyter-hub-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/jupyter-hub",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3132,7 +3132,7 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 		},
 
 		{
-			name: "gpu-operator-variant",
+			name: "gpu-operator-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/gpu-operator",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3156,7 +3156,7 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 
 	if cluster.Spec.NodeInfo.SoftwareConfig.SchedulerType == "volcano" {
 		variants = append(variants, packageVariantSpec{
-			name: "volcano-variant",
+			name: "volcano-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/volcano",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3172,7 +3172,7 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 		})
 
 		variants = append(variants, packageVariantSpec{
-			name: "volcano-vgpu-device-plugin-variant",
+			name: "volcano-vgpu-device-plugin-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/volcano-vgpu-device-plugin",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3188,7 +3188,7 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 		})
 
 		variants = append(variants, packageVariantSpec{
-			name: "kueue-variant",
+			name: "kueue-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/kueue",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3204,7 +3204,7 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 		})
 
 		variants = append(variants, packageVariantSpec{
-			name: "trainer-variant",
+			name: "trainer-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/trainer",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3220,7 +3220,7 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 		})
 	} else {
 		variants = append(variants, packageVariantSpec{
-			name: "hami-variant",
+			name: "hami-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/hami",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3251,7 +3251,7 @@ func (r *RemoteClusterReconciler) createOverlaysPlusPostInstallPackageVariants(c
 	// platform-overlays-variant, post-install-config-variant
 	variantsOverlays := []packageVariantSpec{
 		{
-			name: "services-overlays-variant",
+			name: "services-overlays-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/services-overlays",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3267,7 +3267,7 @@ func (r *RemoteClusterReconciler) createOverlaysPlusPostInstallPackageVariants(c
 		},
 
 		{
-			name: "gpu-monitoring-variant",
+			name: "gpu-monitoring-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/gpu-monitoring",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
@@ -3283,7 +3283,7 @@ func (r *RemoteClusterReconciler) createOverlaysPlusPostInstallPackageVariants(c
 		},
 
 		{
-			name: "ml-system-variant",
+			name: "ml-system-variant-" + cluster.Spec.ClusterName,
 			upstream: packageRef{
 				pkg:      "ml-platform/ml-system",
 				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
