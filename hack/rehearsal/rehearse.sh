@@ -34,11 +34,19 @@
 #   down           stops the operator, deletes the kind cluster
 # Also: status, verify (host), report, and each stage on its own. Everything is logged in $REHEARSAL_DIR (~/.cnlab-rehearsal).
 #
+# For an eight-GPU worker, run the dedicated workflow directly on the host:
+#   hack/rehearsal/rehearse.sh real-gpu inventory
+#   hack/rehearsal/rehearse.sh real-gpu start --indices 0 1 2 3 4
+#
 # Options: --target user@ip  --ssh-key FILE  [--ssh-port 22] [--k8s-version v1.34.2] [--runtime-version V]
 #          [--runtime-os-variant auto] [--timeout MIN=60] [--manage-firewall] [--allow-gpus N=2] [--no-kubectl-fix] [--keep] [--yes]
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+case ${1:-} in
+  real-gpu) shift; exec "$HERE/hallym-real-gpu-host.sh" "$@" ;;
+  real-gpu-cluster) shift; exec "$HERE/hallym-real-gpu-cluster.sh" "$@" ;;
+esac
 REPO="$(cd "$HERE/../.." && pwd)"
 RDIR="${REHEARSAL_DIR:-$HOME/.cnlab-rehearsal}"
 CLUSTER=rehearsal-mgmt

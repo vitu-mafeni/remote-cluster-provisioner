@@ -157,6 +157,22 @@ disabled, passwordless sudo, and `jq`. The workload uses CUDA 12.4 and requires
 compute capability 7.5 or newer. Use `ssh -x` to avoid X11 listeners in host
 preservation snapshots. Use the real GPU inventory and CDI spec for this run.
 
+On the worker itself, `rehearse.sh real-gpu` runs the host stages directly.
+It needs no `--target` or SSH key. The older `rehearse.sh all` drives a separate
+simulator workflow and is not used for eight real GPUs. To reserve indices
+0–4 for research, use:
+
+```bash
+./hack/rehearsal/rehearse.sh real-gpu inventory
+./hack/rehearsal/rehearse.sh real-gpu start --indices 0 1 2 3 4
+```
+
+The script resolves the indices to stable UUIDs before starting the jobs.
+Use the remaining UUIDs in `allowed.txt` for platform scheduling. If the
+worker can access the rehearsal Kubernetes API, it can also run
+`rehearse.sh real-gpu-cluster` with the same explicit context and arguments
+used below.
+
 ### Start and baseline the five research jobs
 
 1. On the worker, list the eight GPU UUIDs. Choose five explicitly and start

@@ -70,7 +70,20 @@ case ${1:-} in
     ;;
   start)
     shift
-    [[ $# = 5 ]] || fail "provide exactly five distinct research GPU UUIDs"
+    if [[ ${1:-} = --indices ]]; then
+      shift
+      [[ $# = 5 ]] || fail "provide exactly five distinct GPU indices after --indices"
+      gpu_map=$("$smi" --query-gpu=index,uuid --format=csv,noheader,nounits)
+      selected=()
+      for index in "$@"; do
+        [[ "$index" =~ ^(0|[1-9][0-9]*)$ ]] || fail "invalid GPU index: $index"
+        uuid=$(awk -F ',[[:space:]]*' -v index_value="$index" '$1 == index_value {print $2}' <<< "$gpu_map")
+        [[ "$uuid" =~ ^GPU-[[:xdigit:]-]+$ ]] || fail "unknown GPU index: $index"
+        selected+=("$uuid")
+      done
+      set -- "${selected[@]}"
+    fi
+    [[ $# = 5 ]] || fail "provide five UUIDs, or use start --indices INDEX INDEX INDEX INDEX INDEX"
     [[ ! -e "$state" ]] || fail "state already exists at $state; use a new state directory for a new run"
     [[ $(inventory | wc -l) = 8 ]] || fail "expected exactly eight physical GPUs"
     docker info --format '{{.ServerVersion}}' >/dev/null
@@ -186,5 +199,5 @@ case ${1:-} in
       fi
     done
     ;;
-  *) fail 'usage: hallym-real-gpu-host.sh inventory | check-idle | start GPU_UUID GPU_UUID GPU_UUID GPU_UUID GPU_UUID | snapshot | verify [--after-teardown] | stop' ;;
+  *) fail 'usage: hallym-real-gpu-host.sh inventory | check-idle | start GPU_UUID... | start --indices INDEX... | snapshot | verify [--after-teardown] | stop' ;;
 esac
