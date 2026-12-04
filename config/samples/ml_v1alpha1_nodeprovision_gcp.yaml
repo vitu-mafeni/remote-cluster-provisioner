@@ -52,7 +52,8 @@ spec:
   # Uncomment to override any individual value:
   # gcpConfig:
   #   projectId: my-project
-  #   zone: us-central1-a
+  #   zone: us-central1-a                    # or only spec.region: a zone offering the machine type (+ accelerator) is chosen
+  #   zoneFallback: true                     # on a capacity error try the region's other zones (default: true without zone, false with one)
   #   network: default                       # or projects/<host>/global/networks/<vpc> (Shared VPC); derived from subnetwork when unset
   #   subnetwork: default                    # name, regions/<r>/subnetworks/<n> or projects/<p>/regions/<r>/subnetworks/<n>; required for custom-mode networks
   #   disableExternalIP: true                # private subnet: no external IP (needs Cloud NAT)
@@ -61,7 +62,7 @@ spec:
   #   # sourceSnapshot: my-boot-snapshot      # or boot the disk from a snapshot (excludes the image fields)
   #   # sourceImage: projects/ubuntu-os-cloud/global/images/ubuntu-2204-jammy-v20260101
   #   bootDiskSizeGB: 100                    # default 50
-  #   bootDiskType: pd-ssd                   # default pd-balanced
+  #   bootDiskType: pd-ssd                   # default by machine series: pd-balanced (n1/n2/e2/c3/g2/...), hyperdisk-balanced (c4/n4/a4/g4/...)
   #   labels:
   #     team: ml
   #   networkTags: [ml-nodes]

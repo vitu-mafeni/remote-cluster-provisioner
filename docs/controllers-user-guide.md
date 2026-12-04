@@ -669,7 +669,8 @@ spec:
   # gcpConfig is optional — everything below is auto-populated when omitted:
   # gcpConfig:
   #   projectId: my-project
-  #   zone: us-central1-a
+  #   zone: us-central1-a                  # or only spec.region: the controller picks a zone offering the machine type (+ accelerator)
+  #   zoneFallback: true                   # try the region's other zones on a capacity error (default: true without zone, false with one)
   #   network: default              # or projects/<host>/global/networks/<vpc> (Shared VPC); derived from subnetwork when unset
   #   subnetwork: default           # name, regions/<r>/subnetworks/<n> or projects/<p>/regions/<r>/subnetworks/<n>
   #   imageFamily: ubuntu-2204-lts  # the default; or a custom image:
@@ -677,7 +678,7 @@ spec:
   #   # sourceSnapshot: my-boot-snapshot   # boots from a snapshot; excludes the image fields
   #   disableExternalIP: false      # true for private subnets (needs Cloud NAT)
   #   bootDiskSizeGB: 100
-  #   bootDiskType: pd-ssd
+  #   bootDiskType: pd-ssd                 # default: chosen by machine series (see below)
   #   labels: {team: ml}
   #   networkTags: [ml-nodes]
   #   spot: false
@@ -710,10 +711,102 @@ No VPN server is contacted. The kubelet node IP is the VM's **internal** IP (rea
 metadata server), so the control plane must be able to route to it (same VPC, VPC peering, Cloud
 VPN/Interconnect), and the control plane's API endpoint must be reachable from the VM.
 
-**GPUs** — N1: `gcpConfig.accelerator: {type: nvidia-tesla-t4, count: 1}`. A2/A3/G2 machine types
-(`a2-highgpu-1g`, `g2-standard-8`, …) include their GPUs: leave `accelerator` unset. GPU VMs use
-`onHostMaintenance: TERMINATE`. As on AWS, the bootstrap installs no NVIDIA software: the GPU Operator
-owns the driver, container toolkit and CDI (leave Secure Boot off, the default, so its driver loads).
+**GPUs** — N1: `gcpConfig.accelerator: {type: nvidia-tesla-t4, count: 1}` (attachable types only). A2/A3/A4/G2/G4
+machine types (`a2-highgpu-1g`, `g2-standard-8`, `g4-standard-12`, …) include their GPUs: leave `accelerator`
+unset, or set it to the series' `-vws` workstation licence only (`nvidia-l4-vws` on g2,
+`nvidia-rtx-pro-6000-vws` on g4) with `count` equal to the machine's GPU count (omit it to use that count).
+Any other accelerator/machine combination is refused. GPU VMs use `onHostMaintenance: TERMINATE`. As on AWS,
+the bootstrap installs no NVIDIA software: the GPU Operator owns the driver, container toolkit and CDI (leave
+Secure Boot off, the default, so its driver loads). Only x86_64 series are accepted (t2a, c4a, n4a, a4x are refused).
+
+**GPU request → machine type** — `ResolveDefaults` turns `gcpConfig.accelerator` into a valid machine type + accelerator:
+
+- *Attached* GPUs (T4, P4, V100) stay on N1: the accelerator is kept and `count` is validated.
+- *Built-in* GPUs (everything else): the accelerator name only selects the machine type; it is then **cleared**
+  (built-in GPUs are not attached) and the substitution is logged and written to `status.message`. This happens only
+  when `instanceType` is empty or is the generic default `n1-standard-8`. A machine type you chose yourself that
+  conflicts with the accelerator is **never rewritten**: it fails permanently with the machine type to use.
+- A count no machine carries fails permanently and lists the valid counts and machine types.
+- `-vws` names (`nvidia-l4-vws`, `nvidia-rtx-pro-6000-vws`) are licences on g2/g4 and are kept; a non-`-vws` L4 / RTX PRO 6000
+  name selects the machine type with nothing attached.
+- `hardwareType: gpu` with neither `instanceType` nor `accelerator` is an error (a bare `nodeLabel: gpu` still defaults to N1 + 1 T4).
+
+| GPU | `accelerator.type` | Attached / built in | Machine type → GPU count | Notes |
+|---|---|---|---|---|
+| NVIDIA T4 | `nvidia-tesla-t4` (`-vws`) | attached to N1 | n1-* → 1, 2, 4 | |
+| NVIDIA P4 | `nvidia-tesla-p4` (`-vws`) | attached to N1 | n1-* → 1, 2, 4 | |
+| NVIDIA V100 | `nvidia-tesla-v100` | attached to N1 | n1-* → 1, 2, 4, 8 | no `-vws` name on the GPU page |
+| A100 40GB | `nvidia-tesla-a100` | built in (A2) | a2-highgpu-1g/2g/4g/8g → 1/2/4/8; a2-megagpu-16g → 16 | |
+| A100 80GB | `nvidia-a100-80gb` | built in (A2 Ultra) | a2-ultragpu-1g/2g/4g/8g → 1/2/4/8 | |
+| L4 | `nvidia-l4`; licence `nvidia-l4-vws` | built in (G2) | g2-standard-4/8/12/16/32 → 1; -24 → 2; -48 → 4; -96 → 8 | count 1 picks g2-standard-4 |
+| H100 80GB | `nvidia-h100-80gb` | built in (A3 High / Edge) | a3-highgpu-1g/2g/4g/8g → 1/2/4/8; a3-edgegpu-8g → 8 | 1g/2g/4g: Spot or Flex-start only (set `spot: true`) |
+| H100 Mega | `nvidia-h100-mega-80gb` | built in (A3 Mega) | a3-megagpu-8g → 8 | |
+| H200 | `nvidia-h200-141gb` | built in (A3 Ultra) | a3-ultragpu-8g → 8 | |
+| B200 | `nvidia-b200` | built in (A4) | a4-highgpu-8g → 8 | |
+| GB200 | `nvidia-gb200` | built in (A4X) | a4x-highgpu-4g → 4 | Arm: refused (x86_64 only) |
+| RTX PRO 6000 | `nvidia-rtx-pro-6000`; licence `nvidia-rtx-pro-6000-vws` | built in (G4) | g4-standard-48/96/192/384 → 1/2/4/8; g4-standard-6/12/24 → 1/8, 1/4, 1/2 | fractional sizes only via explicit `instanceType` |
+
+Sources (Google Cloud docs, read 2026-11-11): <https://docs.cloud.google.com/compute/docs/gpus> (GPU platforms, accelerator names, machine-type
+tables; "For these machine types, the GPU model is automatically attached to the instance."; "N1 machine types don't come with a set number of
+attached GPUs. Instead, you specify the number of GPUs to attach when creating the instance."),
+<https://docs.cloud.google.com/compute/docs/accelerator-optimized-machines>, <https://docs.cloud.google.com/compute/docs/gpus/gpu-regions-zones>.
+Not confirmed (UNVERIFIED): that A4X is Arm (taken from the series table); whether V100 supports `-vws` (the regions page says "T4 or V100 vWS",
+the GPU page says no — not accepted here); P100/K80 do not appear in the current docs and are not accepted.
+
+**Zone fallback and capacity errors** — a zone can list a machine type and still have no capacity for it
+(`ZONE_RESOURCE_POOL_EXHAUSTED`, `ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS`, "does not have enough resources",
+"currently unavailable in the …"). `gcpConfig.zoneFallback` controls whether the other zones of the region are
+tried then: it defaults to **true when only `spec.region` is given** (the controller records the choice in the
+spec) and to **false when you name a `zone`**. Candidates are the `UP` zones of the region that offer the machine
+type and, if set, the accelerator type (within its per-instance count limit): the named zone first, then the others
+alphabetically. Only capacity errors move on to the next zone (GCE's "not supported in this zone with your
+configuration" does too); invalid configuration, quota, permission, disk-type and machine-type-not-found errors never
+do — they fail as before, with Google's text unchanged. The instance, its boot disk and any leftover of a failed
+zone are deleted before the next zone is tried; subnetwork, firewall rules and the VPN peer are regional and are
+created once. Each zone found without capacity is recorded in `status.exhaustedZones` immediately, so a controller
+restart in the middle of a pass does not retry it. A fallback to another zone does **not** use one of the 5
+`provisionRetryCount` attempts; only a pass over all candidates that finds nothing counts as one, fails with
+`no capacity for <machine> (+ <accelerator>) in <zones tried>; tried all zones of <region>. Try again later or use
+another region` (distinct from configuration errors) and is retried later with the normal backoff. If every zone says
+the configuration is not supported there, the failure is permanent instead. `status.zone` shows where the node landed.
+
+**Boot disk type, NIC and scheduling** — `gcpConfig.bootDiskType` is used verbatim when set (it must be offered
+in the zone, checked with `diskTypes.list`). When unset the controller takes the first type of the series'
+preference list (series = the part of `instanceType` before the first `-`; `custom-*` is N1) that the zone
+offers, and if GCE still answers "disk type … cannot be used by … machine type" it retries once with the next
+of `pd-balanced`, `hyperdisk-balanced`, `pd-ssd` (not counted as a provisioning retry). `bootDiskSizeGB` must meet
+the disk type's minimum. Defaults (one table, `provider/gcp/series.go`):
+
+| Series | Boot disk (preference) | nicType | onHostMaintenance |
+|---|---|---|---|
+| n1, n2, n2d, t2d, c2, c2d | pd-balanced, pd-ssd | VIRTIO_NET | MIGRATE |
+| e2 | pd-balanced, pd-ssd | VIRTIO_NET | MIGRATE |
+| m1, m2 | pd-balanced, pd-ssd, hyperdisk-balanced | VIRTIO_NET | MIGRATE |
+| m3 | pd-balanced, pd-ssd, hyperdisk-balanced | GVNIC | MIGRATE |
+| c3, c3d | pd-balanced, pd-ssd, hyperdisk-balanced | GVNIC | MIGRATE |
+| h3 | pd-balanced, hyperdisk-balanced | GVNIC | MIGRATE |
+| z3 | pd-balanced, pd-ssd, hyperdisk-balanced | GVNIC | not set (live migration depends on the Titanium SSD size) |
+| c4, c4d, n4, m4 | hyperdisk-balanced | GVNIC | MIGRATE |
+| any `*-metal` type (c3/c4/z3/x4 bare metal), x4 | hyperdisk-balanced | IDPF | TERMINATE (Spot refused) |
+| a2, g2 (GPU) | pd-balanced, pd-ssd | VIRTIO_NET | TERMINATE |
+| a3 highgpu/megagpu/edgegpu (GPU) | pd-balanced, pd-ssd, hyperdisk-balanced | GVNIC | TERMINATE |
+| a3-ultragpu, a4, g4 (GPU) | hyperdisk-balanced | GVNIC | TERMINATE |
+| N1 + `accelerator` | as n1 | VIRTIO_NET | TERMINATE |
+| unknown series | pd-balanced, hyperdisk-balanced (+ create-time fallback) | API default | not set |
+
+Sources (Google Cloud docs, checked 2026-11-10): general-purpose / compute- / memory- / storage- /
+accelerator-optimized machines, machine-resource, disks/hyperdisks, using-gvnic, host-maintenance-overview,
+setting-vm-host-options, gpus/about-gpus. Notes: Hyperdisk Balanced is listed for n1/n2/n2d/e2/c2d only behind
+"contact your account team" and the docs tell you to use Persistent Disk for boot disks of 1st/2nd-generation
+series, so it is not a default there; t2d, c2, a2 and g2 do not support it. Hyperdisk Balanced needs at least 4 GiB.
+`a3-highgpu-1g/2g/4g` can only be created as Spot VMs (`gcpConfig.spot: true`); `a3-ultragpu` and `a4` need a
+reservation, Spot or Flex-start capacity, which the spec cannot express beyond `spot`.
+Accelerators: only T4, P4 (and their `-vws`) and V100 attach to N1; a2/a3/a4 have no vWS option.
+
+Local SSDs are never requested (series that attach them, e.g. `-lssd` types, do so themselves). Errors that a
+retry cannot fix (invalid configuration, quota, machine type not offered in the zone) fail the NodeProvision
+immediately instead of using the 5 retries; Google's error text is kept in `status.message`. If the zone does not
+offer the machine type, the message names the zones of the region that do.
 
 **Firewall rules** — created per node, targeted at the node's own network tag, named
 `np-<instance>-<wg|ssh|mgmt>`, and deleted with the node:
@@ -1463,7 +1556,7 @@ metrics endpoint on the controller Deployment.
 | `credentialsRef` | secret ref | key auto-detected if omitted |
 | `disableVPN` | bool | default `false`; join the node without WireGuard. Normally **inherited** from the cluster (`RemoteCluster` control-plane → `NodeProvisionNetConfig` → `NodeProvision`); setting `true` against a VPN cluster fails the provision. Set at creation; not changeable afterwards (see [§5.3](#53-nodeprovision--add-a-node-from-the-remote-cluster), [§7.5](#75-operational-notes)) |
 | `awsConfig` | object | `vpcId`, `subnetId`, `securityGroupIds[]`, `disablePublicIp`, `amiName`, `amiOwners[]`, `rootSnapshotId`, `skipControlPlaneVpcCheck`, `ami`, `keyPairName`, `iamInstanceProfile`, `tags{}`, `rootVolumeSizeGB` — all auto-resolved if omitted |
-| `gcpConfig` | object | `projectId`, `zone`, `network`, `subnetwork`, `sourceImage` / `imageFamily` / `imageProject` / `sourceSnapshot`, `bootDiskSizeGB`, `bootDiskType`, `labels{}`, `networkTags[]`, `serviceAccountEmail`, `serviceAccountScopes[]`, `accelerator{type,count}`, `spot`, `disableExternalIP`, `firewallSourceRanges[]` — all optional, auto-resolved if omitted (see [§5.4](#54-nodeprovision-on-google-cloud-gcp)) |
+| `gcpConfig` | object | `projectId`, `zone`, `zoneFallback`, `network`, `subnetwork`, `sourceImage` / `imageFamily` / `imageProject` / `sourceSnapshot`, `bootDiskSizeGB`, `bootDiskType`, `labels{}`, `networkTags[]`, `serviceAccountEmail`, `serviceAccountScopes[]`, `accelerator{type,count}`, `spot`, `disableExternalIP`, `firewallSourceRanges[]` — all optional, auto-resolved if omitted (see [§5.4](#54-nodeprovision-on-google-cloud-gcp)) |
 
 **Status:**
 
@@ -1472,6 +1565,7 @@ metrics endpoint on the controller Deployment.
 | `phase` | `Pending`, `Validating`, `Provisioning`, `CreatingInstance` and `WaitingForInstance` (AWS, GCP), `ConfiguringVPN` (skipped when the VPN is disabled), `Bootstrapping`, `Joining`, `RegisteringNode`, `VerifyingHealth`, `PrePullingImages`, `Ready`, `Failed`, `Deleting`; the order differs by provider — see [§2.3](#23-nodeprovision-what-happens-phase-by-phase) |
 | `message` | Human-readable status |
 | `instanceId` / `hostname` / `ipAddress` | Identity (`instanceId` is the instance name on GCP) |
+| `zone` / `exhaustedZones[]` | GCP only: the zone the instance landed in (can differ from `gcpConfig.zone` after a zone fallback); the zones found without capacity during the current pass (cleared when a new pass starts) |
 | `publicIp` / `privateIp` | AWS and GCP (the instance's external / internal address) |
 | `vpnIp` | VPN IP allocated for this node |
 | `progress` | 0–100 |

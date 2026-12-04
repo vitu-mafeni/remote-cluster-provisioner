@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 
 	"golang.org/x/oauth2"
@@ -37,6 +38,11 @@ const (
 	KindPermissionDenied
 	KindAuth
 	KindTransient
+	// KindUnsupportedConfig is GCE's "the machine type/accelerator combination is
+	// not supported in this zone with your configuration", delivered with the
+	// stockout error code (ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS) although no
+	// capacity shortage is involved: retrying cannot help.
+	KindUnsupportedConfig
 )
 
 func (k Kind) String() string {
@@ -55,6 +61,8 @@ func (k Kind) String() string {
 		return "AuthFailure"
 	case KindTransient:
 		return "Transient"
+	case KindUnsupportedConfig:
+		return "UnsupportedConfig"
 	default:
 		return "Other"
 	}
@@ -97,6 +105,9 @@ func Classify(err error) Kind {
 	text := errText(err)
 	code := httpCode(err)
 
+	if isUnsupportedConfigText(text) {
+		return KindUnsupportedConfig
+	}
 	switch {
 	case strings.Contains(text, "quota_exceeded"), strings.Contains(text, "quotaexceeded"),
 		strings.Contains(text, "quota '") && strings.Contains(text, "exceeded"),
@@ -104,6 +115,7 @@ func Classify(err error) Kind {
 		return KindQuota
 	case strings.Contains(text, "zone_resource_pool_exhausted"), strings.Contains(text, "resource pool exhausted"),
 		strings.Contains(text, "does not have enough resources"), strings.Contains(text, "stockout"),
+		strings.Contains(text, "currently unavailable in the"),
 		strings.Contains(text, "resource_pool_exhausted"):
 		return KindStockout
 	}
@@ -144,6 +156,23 @@ func Classify(err error) Kind {
 	return KindOther
 }
 
+// isUnsupportedConfigText matches "A <machine type> VM instance with N <gpu>
+// accelerator(s) is not supported in the <zone> zone with your configuration".
+func isUnsupportedConfigText(lowerText string) bool {
+	return strings.Contains(lowerText, "is not supported in the") && strings.Contains(lowerText, "zone with your configuration")
+}
+
+var zonesAvailableRE = regexp.MustCompile(`key:"zonesAvailable"\s+value:"([^"]*)"`)
+
+// zonesAvailable extracts the zones GCE lists as supporting the configuration
+// (error_info metadata "zonesAvailable"); "" when absent.
+func zonesAvailable(err error) string {
+	if m := zonesAvailableRE.FindStringSubmatch(err.Error()); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
 // IsNotFound reports whether err means the resource does not exist.
 func IsNotFound(err error) bool { return Classify(err) == KindNotFound }
 
@@ -179,6 +208,13 @@ func Describe(err error) string {
 		return fmt.Sprintf("GCP quota exceeded (raise the quota or pick another region/machine type): %v", err)
 	case KindStockout:
 		return fmt.Sprintf("the zone has no capacity for this machine type/GPU right now (try another zone): %v", err)
+	case KindUnsupportedConfig:
+		// The actionable part comes first: status messages are truncated.
+		zones := ""
+		if z := zonesAvailable(err); z != "" {
+			zones = " Zones that support it: " + z + "."
+		}
+		return fmt.Sprintf("this machine type/accelerator configuration is not supported in the zone (not a capacity shortage; retrying will not help — use another zone or change the machine type/accelerator).%s Google's error: %v", zones, err)
 	case KindPermissionDenied:
 		return fmt.Sprintf("permission denied (the service account needs roles/compute.instanceAdmin.v1 and roles/compute.securityAdmin or equivalent, and the Compute Engine API must be enabled): %v", err)
 	case KindAuth:
@@ -201,3 +237,67 @@ func (e *apiError) Unwrap() error { return e.cause }
 func apiErrorf(cause error, format string, args ...any) error {
 	return &apiError{msg: fmt.Sprintf(format, args...) + ": " + Describe(cause), cause: cause}
 }
+
+// permanentError marks a failure that retrying cannot fix (an invalid
+// configuration, a machine type the zone does not offer, a quota). The text is
+// the wrapped error's, unchanged.
+type permanentError struct{ err error }
+
+func (e *permanentError) Error() string { return e.err.Error() }
+func (e *permanentError) Unwrap() error { return e.err }
+
+// Permanent marks err as not worth retrying (nil stays nil).
+func Permanent(err error) error {
+	if err == nil || IsPermanent(err) {
+		return err
+	}
+	return &permanentError{err: err}
+}
+
+// IsPermanent reports whether err (or a cause) was marked with Permanent.
+func IsPermanent(err error) bool {
+	var pe *permanentError
+	return errors.As(err, &pe)
+}
+
+// permanentAPIError reports whether a Compute API error can never succeed on a
+// retry: a quota, or a 4xx other than auth/permission (handled by their own
+// advice), not-found, conflict and throttling. Stockouts and 5xx/429 are
+// transient and stay retryable.
+func permanentAPIError(err error) bool {
+	switch Classify(err) {
+	case KindQuota, KindNotFound, KindUnsupportedConfig:
+		return true
+	case KindOther:
+		c := httpCode(err)
+		return c >= 400 && c < 500
+	}
+	return false
+}
+
+// IsZoneCapacityError reports whether an instances.insert error is zone-specific
+// and may succeed in another zone: a capacity shortage (ZONE_RESOURCE_POOL_EXHAUSTED,
+// ..._WITH_DETAILS, "does not have enough resources", "currently unavailable in
+// the") or GCE's "not supported in this zone with your configuration" (sent with
+// the same code). The structured reason is checked first, then the message.
+func IsZoneCapacityError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ge *googleapi.Error
+	if errors.As(err, &ge) {
+		for _, e := range ge.Errors {
+			r := strings.ToUpper(e.Reason)
+			if strings.HasPrefix(r, "ZONE_RESOURCE_POOL_EXHAUSTED") || r == "RESOURCE_POOL_EXHAUSTED" {
+				return true
+			}
+		}
+	}
+	switch Classify(err) {
+	case KindStockout, KindUnsupportedConfig:
+		return true
+	}
+	return false
+}
+
+func asNoCapacity(err error, target **NoCapacityError) bool { return errors.As(err, target) }

@@ -295,7 +295,7 @@ func TestBuildInstance_Defaults(t *testing.T) {
 	}
 	d := inst.GetDisks()[0]
 	if !d.GetBoot() || !d.GetAutoDelete() || d.GetInitializeParams().GetDiskSizeGb() != 50 ||
-		d.GetInitializeParams().GetDiskType() != "zones/us-central1-a/diskTypes/pd-balanced" ||
+		d.GetInitializeParams().GetDiskType() != "projects/proj-1/zones/us-central1-a/diskTypes/pd-balanced" ||
 		!strings.Contains(d.GetInitializeParams().GetSourceImage(), "ubuntu-2204") {
 		t.Errorf("boot disk: %v", d)
 	}
@@ -306,8 +306,8 @@ func TestBuildInstance_Defaults(t *testing.T) {
 	if len(nic.GetAccessConfigs()) != 1 || nic.GetAccessConfigs()[0].GetType() != "ONE_TO_ONE_NAT" {
 		t.Error("an ephemeral external IP is attached by default")
 	}
-	if inst.GetScheduling() != nil || len(inst.GetGuestAccelerators()) != 0 || len(inst.GetServiceAccounts()) != 0 {
-		t.Error("a plain CPU node needs no scheduling override, accelerators or service account")
+	if inst.GetScheduling().GetOnHostMaintenance() != "MIGRATE" || len(inst.GetGuestAccelerators()) != 0 || len(inst.GetServiceAccounts()) != 0 {
+		t.Error("a plain CPU node live-migrates and needs no accelerators or service account")
 	}
 	if tags := inst.GetTags().GetItems(); len(tags) != 1 || tags[0] != NodeTag("worker-1") {
 		t.Errorf("tags: %v", tags)
@@ -331,7 +331,7 @@ func TestBuildInstance_Overrides(t *testing.T) {
 		c.ServiceAccountEmail = "sa@proj-1.iam.gserviceaccount.com"
 	})
 	d := inst.GetDisks()[0].GetInitializeParams()
-	if d.GetDiskSizeGb() != 200 || d.GetDiskType() != "zones/us-central1-a/diskTypes/pd-ssd" {
+	if d.GetDiskSizeGb() != 200 || d.GetDiskType() != "projects/proj-1/zones/us-central1-a/diskTypes/pd-ssd" {
 		t.Errorf("disk: %v", d)
 	}
 	nic := inst.GetNetworkInterfaces()[0]
@@ -564,21 +564,21 @@ func TestFindInstance(t *testing.T) {
 
 	f := newFakeCompute()
 	useFake(t, f)
-	if id, err := FindInstance(ctx, np, testCreds()); err != nil || id != "" {
+	if id, _, err := FindInstance(ctx, np, testCreds()); err != nil || id != "" {
 		t.Errorf("nothing launched: %q %v", id, err)
 	}
 	f.put("us-central1-a", ownedInstance(np, "TERMINATED"))
-	if id, err := FindInstance(ctx, np, testCreds()); err != nil || id != "worker-1" {
+	if id, _, err := FindInstance(ctx, np, testCreds()); err != nil || id != "worker-1" {
 		t.Errorf("an owned instance is found whatever its state (the wait step judges it): %q %v", id, err)
 	}
 	foreign := ownedInstance(np, "RUNNING")
 	foreign.Labels = map[string]string{LabelUID: "other"}
 	f.put("us-central1-a", foreign)
-	if id, err := FindInstance(ctx, np, testCreds()); err != nil || id != "" {
+	if id, _, err := FindInstance(ctx, np, testCreds()); err != nil || id != "" {
 		t.Errorf("someone else's instance must be reported absent: %q %v", id, err)
 	}
 	f.getInstanceErr = gerr(503, "backendError", "x")
-	if _, err := FindInstance(ctx, np, testCreds()); err == nil {
+	if _, _, err := FindInstance(ctx, np, testCreds()); err == nil {
 		t.Error("lookup errors must surface")
 	}
 	// zone never resolved: nothing can exist, and no API call is made
@@ -586,7 +586,7 @@ func TestFindInstance(t *testing.T) {
 	useFake(t, f)
 	unresolved := testNP()
 	unresolved.Spec.GCPConfig.Zone = ""
-	if id, err := FindInstance(ctx, unresolved, testCreds()); err != nil || id != "" || f.getInstanceN != 0 {
+	if id, _, err := FindInstance(ctx, unresolved, testCreds()); err != nil || id != "" || f.getInstanceN != 0 {
 		t.Errorf("unresolved zone: %q %v calls=%d", id, err, f.getInstanceN)
 	}
 }

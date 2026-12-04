@@ -38,19 +38,39 @@ type fakeCompute struct {
 	subnets   map[string]*computepb.Subnetwork // key project/region/name
 	zones     []*computepb.Zone
 	machines  map[string]bool // zone/type available
-	accels    map[string]bool // zone/type available
-	images    map[string]*computepb.Image
-	imgByName map[string]*computepb.Image    // key project/name
-	snapshots map[string]*computepb.Snapshot // key project/name
+	// machineInfo optionally enriches GetMachineType (key zone/type).
+	machineInfo map[string]*computepb.MachineType
+	// diskTypes lists the disk types per zone; nil means the default set.
+	diskTypes        map[string][]*computepb.DiskType
+	listDiskTypesErr error
+	accels           map[string]bool // zone/type available
+	images           map[string]*computepb.Image
+	imgByName        map[string]*computepb.Image    // key project/name
+	snapshots        map[string]*computepb.Snapshot // key project/name
 
 	// error injection (nil = succeed)
 	getInstanceErr    error
 	insertInstanceErr error
-	deleteInstanceErr error
-	getFirewallErr    error
-	insertFirewallErr error
-	deleteFirewallErr error
-	listZonesErr      error
+	// disks are the zonal disks (key zone/name); deletedDisks records DeleteDisk calls.
+	disks        map[string]*computepb.Disk
+	deletedDisks []string
+	// insertedZones records the zone of every insert, in order.
+	insertedZones []string
+	deleteDiskErr error
+	// accelInfo optionally enriches GetAcceleratorType (key zone/type).
+	accelInfo map[string]*computepb.AcceleratorType
+	// leftoverOnFail makes a failed insert leave a labelled boot disk behind, as a
+	// partially created instance would.
+	leftoverOnFail bool
+	// zoneInsertErrs maps a zone to the error every insert in it returns.
+	zoneInsertErrs map[string]error
+	// insertInstanceErrs are returned by successive inserts (then insertInstanceErr).
+	insertInstanceErrs []error
+	deleteInstanceErr  error
+	getFirewallErr     error
+	insertFirewallErr  error
+	deleteFirewallErr  error
+	listZonesErr       error
 
 	// call records
 	inserted        []*computepb.Instance
@@ -114,9 +134,28 @@ func (f *fakeCompute) InsertInstance(_ context.Context, project, zone, requestID
 	defer f.mu.Unlock()
 	f.rec(project)
 	f.inserted = append(f.inserted, inst)
+	f.insertedZones = append(f.insertedZones, zone)
 	f.insertRequestID = append(f.insertRequestID, requestID)
-	if f.insertInstanceErr != nil {
-		return f.insertInstanceErr
+	fail := func(err error) error {
+		if f.leftoverOnFail {
+			if f.disks == nil {
+				f.disks = map[string]*computepb.Disk{}
+			}
+			f.disks[zone+"/"+inst.GetName()] = &computepb.Disk{Name: proto.String(inst.GetName()), Labels: inst.GetLabels()}
+		}
+		return err
+	}
+	if zerr, ok := f.zoneInsertErrs[zone]; ok {
+		return fail(zerr)
+	}
+	if len(f.insertInstanceErrs) > 0 {
+		err := f.insertInstanceErrs[0]
+		f.insertInstanceErrs = f.insertInstanceErrs[1:]
+		if err != nil {
+			return fail(err)
+		}
+	} else if f.insertInstanceErr != nil {
+		return fail(f.insertInstanceErr)
 	}
 	key := zone + "/" + inst.GetName()
 	if _, ok := f.instances[key]; ok {
@@ -222,15 +261,68 @@ func (f *fakeCompute) GetMachineType(_ context.Context, _, zone, name string) (*
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.machines[zone+"/"+name] {
+		if mt, ok := f.machineInfo[zone+"/"+name]; ok {
+			return mt, nil
+		}
 		return &computepb.MachineType{Name: proto.String(name)}, nil
 	}
 	return nil, gerr(404, "notFound", "machine type not found")
+}
+
+func (f *fakeCompute) GetDisk(_ context.Context, _, zone, name string) (*computepb.Disk, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if d, ok := f.disks[zone+"/"+name]; ok {
+		return d, nil
+	}
+	return nil, gerr(404, "notFound", "disk not found")
+}
+
+func (f *fakeCompute) DeleteDisk(_ context.Context, _, zone, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deletedDisks = append(f.deletedDisks, zone+"/"+name)
+	if f.deleteDiskErr != nil {
+		return f.deleteDiskErr
+	}
+	if _, ok := f.disks[zone+"/"+name]; !ok {
+		return gerr(404, "notFound", "disk not found")
+	}
+	delete(f.disks, zone+"/"+name)
+	return nil
+}
+
+func diskTypeFixture(name, valid string) *computepb.DiskType {
+	return &computepb.DiskType{Name: proto.String(name), ValidDiskSize: proto.String(valid)}
+}
+
+// defaultDiskTypes is what a typical zone offers.
+func defaultDiskTypes() []*computepb.DiskType {
+	return []*computepb.DiskType{
+		diskTypeFixture("pd-standard", "10GB-65536GB"), diskTypeFixture("pd-balanced", "10GB-65536GB"),
+		diskTypeFixture("pd-ssd", "10GB-65536GB"), diskTypeFixture("hyperdisk-balanced", "4GB-65536GB"),
+	}
+}
+
+func (f *fakeCompute) ListDiskTypes(_ context.Context, _, zone string) ([]*computepb.DiskType, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listDiskTypesErr != nil {
+		return nil, f.listDiskTypesErr
+	}
+	if d, ok := f.diskTypes[zone]; ok {
+		return d, nil
+	}
+	return defaultDiskTypes(), nil
 }
 
 func (f *fakeCompute) GetAcceleratorType(_ context.Context, _, zone, name string) (*computepb.AcceleratorType, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.accels[zone+"/"+name] {
+		if at, ok := f.accelInfo[zone+"/"+name]; ok {
+			return at, nil
+		}
 		return &computepb.AcceleratorType{Name: proto.String(name)}, nil
 	}
 	return nil, gerr(404, "notFound", "accelerator type not found")
@@ -369,6 +461,7 @@ esac
 		t.Fatal(err)
 	}
 	gce := newFakeCompute()
+	gce.machines["us-central1-a/e2-standard-4"] = true
 	useFake(t, gce)
 	return &provEnv{Stubs: stubs, client: &sshhelper.Client{Conn: srv.Dial(t)}, conf: conf, gce: gce, np: testNP(), nc: nc, pubKey: pub}
 }

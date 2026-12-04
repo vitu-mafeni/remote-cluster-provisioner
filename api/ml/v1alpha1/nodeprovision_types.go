@@ -161,6 +161,16 @@ type GCPConfig struct {
 	// Zone is the compute zone, e.g. "us-central1-a" (see the type comment).
 	// +optional
 	Zone string `json:"zone,omitempty"`
+	// ZoneFallback lets the controller try the other zones of the region when the
+	// chosen zone has no capacity for the machine type (and accelerator)
+	// (ZONE_RESOURCE_POOL_EXHAUSTED and similar). Candidates are the UP zones of
+	// the region that offer the machine type and accelerator: the zone first, then
+	// the others alphabetically. Defaults to true when zone is left empty (the
+	// controller records the resolved choice here) and to false when zone is set
+	// explicitly. Only capacity errors fall back; configuration, quota and
+	// permission errors never do.
+	// +optional
+	ZoneFallback *bool `json:"zoneFallback,omitempty"`
 	// Network is the VPC network name or "projects/<host>/global/networks/<n>"
 	// (Shared VPC). When unset it is taken from subnetwork if that is set,
 	// otherwise "default". If both are set the subnetwork must belong to it.
@@ -200,8 +210,14 @@ type GCPConfig struct {
 	// +kubebuilder:validation:Minimum=10
 	// +optional
 	BootDiskSizeGB int32 `json:"bootDiskSizeGB,omitempty"`
-	// BootDiskType is the persistent disk type, e.g. "pd-balanced" (default),
-	// "pd-ssd", "pd-standard" or a hyperdisk type required by newer machine series.
+	// BootDiskType is the boot disk type, used verbatim when set (e.g.
+	// "pd-balanced", "pd-ssd", "hyperdisk-balanced"); it must be offered in the
+	// zone (diskTypes.list) or provisioning fails with a clear message. When unset
+	// it is chosen by machine series (the part of instanceType before the first
+	// "-"): the first type of the series' preference list that the zone offers,
+	// e.g. pd-balanced for n1/n2/e2/c3/g2, hyperdisk-balanced for c4/n4/a4/g4 (see the user guide table). If
+	// GCE still rejects it for the machine type, the next of pd-balanced,
+	// hyperdisk-balanced, pd-ssd is tried once.
 	// +optional
 	BootDiskType string `json:"bootDiskType,omitempty"`
 	// Labels are extra GCE labels for the instance. Controller labels cannot be overridden.
@@ -218,7 +234,10 @@ type GCPConfig struct {
 	// Defaults to cloud-platform (access is then governed by IAM).
 	// +optional
 	ServiceAccountScopes []string `json:"serviceAccountScopes,omitempty"`
-	// Accelerator attaches GPUs to an N1 instance (see GCPAccelerator). GPU
+	// Accelerator attaches GPUs to an N1 instance (see GCPAccelerator). For
+	// machine types with built-in GPUs (g2, g4, a-series) it may only name that
+	// series' "-vws" workstation licence (e.g. nvidia-rtx-pro-6000-vws on g4,
+	// nvidia-l4-vws on g2), with count equal to the machine's GPU count. GPU
 	// instances always use onHostMaintenance=TERMINATE.
 	// +optional
 	Accelerator *GCPAccelerator `json:"accelerator,omitempty"`
@@ -335,6 +354,17 @@ type NodeProvisionStatus struct {
 
 	// Assigned hostname.
 	Hostname string `json:"hostname,omitempty"`
+
+	// Zone is the zone the GCE instance was created in (GCP). With
+	// gcpConfig.zoneFallback it can differ from spec.gcpConfig.zone.
+	// +optional
+	Zone string `json:"zone,omitempty"`
+
+	// ExhaustedZones are the zones in which the current GCP provisioning pass
+	// found no capacity. They are skipped when the pass continues (also after a
+	// controller restart) and cleared when a new pass starts.
+	// +optional
+	ExhaustedZones []string `json:"exhaustedZones,omitempty"`
 
 	// IPAddress is the VPN (WireGuard) IP assigned to the node.
 	IPAddress string `json:"ipAddress,omitempty"`
