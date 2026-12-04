@@ -1,0 +1,32 @@
+# Single copy of the scheduler configuration (deploy/trainer/render-scheduler-config.sh reads it for install.sh and the
+# kind verification).
+#   - deviceshare with VGPUEnable: Volcano places pods on vGPU slices (volcano.sh/vgpu-number|-memory|-cores) handed out
+#     by volcano-vgpu-device-plugin.
+#   - actions are enqueue, allocate, backfill only. No preempt and no reclaim: Kueue is the ONLY preemptor.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: volcano-values
+  namespace: volcano-system
+data:
+  values.yaml: |
+    custom:
+      scheduler_config_override: |
+        actions: "enqueue, allocate, backfill"
+        tiers:
+        - plugins:
+          - name: priority
+          - name: gang
+          - name: conformance
+        - plugins:
+          - name: overcommit
+          - name: drf
+          - name: deviceshare
+            arguments:
+              deviceshare.VGPUEnable: true
+              # binpack fills one card before the next; use "spread" to favour isolation over density.
+              deviceshare.SchedulePolicy: binpack
+          - name: predicates
+          - name: proportion
+          - name: nodeorder
+          - name: binpack

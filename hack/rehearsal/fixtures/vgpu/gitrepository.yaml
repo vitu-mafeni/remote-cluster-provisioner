@@ -1,0 +1,12 @@
+# The v1.12.0 tag has no Helm chart (only the static YAML); the chart lives on main, so the commit is pinned and must be
+# updated deliberately. Never run on a GPU node yet.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: volcano-vgpu-device-plugin
+  namespace: kube-system
+spec:
+  interval: 1h
+  url: https://github.com/Project-HAMi/volcano-vgpu-device-plugin
+  ref:
+    commit: 5283c861b7f4bd4169d86daf4d03d34ac056d5fb

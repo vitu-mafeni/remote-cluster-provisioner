@@ -1,0 +1,62 @@
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: volcano-vgpu-device-plugin
+  namespace: kube-system
+spec:
+  interval: 10m
+  chart:
+    spec:
+      chart: ./deployments/helm/volcano-vgpu-device-plugin
+      sourceRef:
+        kind: GitRepository
+        name: volcano-vgpu-device-plugin
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  # The plugin loads NVML, so its own container needs the NVIDIA driver mounted. Our GPU nodes run CRI-O with default_runtime =
+  # "runc" (see deploy/k8s/25-nvidia-legacy-runtime-handler.yaml), so without a runtime class the plugin dies with
+  # "Failed to initialize NVML: ERROR_LIBRARY_NOT_FOUND" and the node reports no vGPU resources. The chart has no value for it,
+  # hence the post-renderer. nvidia-legacy is the class the workloads use too (GPU_RUNTIME_CLASS in
+  # deploy/k8s/02-configmap-quota-api.yaml); the "nvidia" class runs in CDI mode and cannot resolve the plugin's GPU UUIDs.
+  postRenderers:
+  - kustomize:
+      patches:
+      - target:
+          kind: DaemonSet
+          name: volcano-device-plugin
+        patch: |
+          apiVersion: apps/v1
+          kind: DaemonSet
+          metadata:
+            name: volcano-device-plugin
+          spec:
+            template:
+              spec:
+                runtimeClassName: nvidia-legacy
+      # The plugin writes each container's usage file under $HOOK_PATH/vgpu/containers/<pod-uid>_<container>/ but the monitor
+      # scans $HOOK_PATH/containers/ (empty), so it reported no per-pod GPU usage at all: "My GPU usage" stayed empty. Pointing
+      # the monitor's HOOK_PATH one level down makes it find the files and match pods (seen in its log: "Pod matched!").
+      - target:
+          kind: DaemonSet
+          name: volcano-device-plugin
+        patch: |
+          apiVersion: apps/v1
+          kind: DaemonSet
+          metadata:
+            name: volcano-device-plugin
+          spec:
+            template:
+              spec:
+                containers:
+                - name: monitor
+                  env:
+                  - name: HOOK_PATH
+                    value: /usr/local/vgpu/vgpu
+  valuesFrom:
+  - kind: ConfigMap
+    name: volcano-vgpu-device-plugin-values
+    valuesKey: values.yaml

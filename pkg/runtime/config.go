@@ -26,6 +26,20 @@ type Config struct {
 	OSVariant string
 	Username  string
 	Token     string // never log this value
+
+	// PreserveHost makes the install safe for a host that already runs other
+	// workloads (RemoteCluster spec.safety.mode PreserveExisting): the deb is
+	// installed without --force-overwrite after a file-collision check, through
+	// an apt plan guard that refuses removals and upgrades of installed
+	// packages, an ORAS that is already present is kept, existing CRI-O, CRIU
+	// and CNI files are never edited or overwritten. It is set by pkg/kubeadm,
+	// not by the user.
+	PreserveHost bool
+
+	// PathExclude lists files of the package that are not installed (taken out of the package before it is installed) and are
+	// skipped by the collision check, for example /usr/bin/runc owned by Docker's containerd.io.
+	// Only used with PreserveHost.
+	PathExclude []string
 }
 
 // ApplyDefaults fills zero-value fields with the package defaults.

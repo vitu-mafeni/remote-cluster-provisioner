@@ -1,0 +1,121 @@
+# ============================================================================
+# RemoteCluster for the Hallym DGX H200: install the platform NEXT TO the users' running work.
+# Read docs/hallym-install.md first: its pre-install checklist must be done before this is applied.
+#
+# Replace every CHANGE_ME, the example GPU UUIDs (nvidia-smi -L on the host) and the example
+# addresses. Never commit the Secrets below with real values: create them with kubectl (see the guide).
+#
+# What spec.safety.mode: PreserveExisting does is described in docs/controllers-user-guide.md
+# ("spec.safety"). In short: a read-only preflight first, nothing of the host is stopped, reset,
+# upgraded or overwritten, every change is recorded in a ledger, the host is compared with a baseline
+# after every phase, no GPU is exposed to the platform (the node is NOT labelled gpu=on), and the
+# teardown removes only what the ledger lists.
+# ============================================================================
+apiVersion: infra.dcn.ssu.ac.kr/v1
+kind: RemoteCluster
+metadata:
+  name: hallym-dgx
+  namespace: default
+spec:
+  clusterName: "hallym-dgx"
+
+  # An address bound to a local interface of the node (the operator also uses it for SSH).
+  host: "192.0.2.10"
+  port: "22"
+  # Needs passwordless sudo: the operator runs `sudo` without a password.
+  user: "ubuntu"
+
+  disableVPN: true # required by PreserveExisting (the VPN setup is not covered by the guard)
+
+  nodeInfo:
+    nodeType: "control-plane" # a single node: control plane and GPU worker in one
+    hardwareType: "gpu"
+    softwareConfig:
+      kubernetesVersion: "v1.34.2"
+      schedulerType: "volcano" # Volcano + the vGPU device plugin (left off until you label the node)
+      cnlabRuntime:
+        version: "1.0.3"
+        osVariant: auto
+        credentialsRef: # Secret with username and token (read:packages) for ghcr.io
+          name: cnlab-runtime-registry
+          namespace: default
+
+  auth:
+    sshPrivateKeySecretRef:
+      name: hallym-dgx-ssh
+      key: ssh-privatekey
+    # or, instead of the key:
+    # passwordSecretRef:
+    #   name: hallym-dgx-ssh
+    #   key: password
+
+  # The same values as your other RemoteClusters (the platform packages come from this repository).
+  gitConfig:
+    enable: "true"
+    gitServer: "https://CHANGE_ME.example.org"
+    gitUsername: "CHANGE_ME"
+    upstreamPlatformRepo: "CHANGE_ME"
+    packageRevision: "CHANGE_ME"
+
+  safety:
+    mode: PreserveExisting
+
+    # REQUIRED on a GPU node. Only these GPUs may be given to the platform and every one of them must be
+    # idle when provisioning starts (a GPU with a compute process blocks the preflight). Leave the
+    # users' GPUs out. The list is recorded as the node annotation infra.dcn.ssu.ac.kr/gpu-allowlist and
+    # the vGPU device plugin is restricted to it: labelling the node gpu=on later exposes ONLY these.
+    gpuAllowList:
+      - "GPU-00000000-0000-0000-0000-000000000002"
+      - "GPU-00000000-0000-0000-0000-000000000003"
+
+    # Docker's containerd.io owns /usr/bin/runc; the cnlab-runtime package ships its own and is never
+    # allowed to overwrite it. CRI-O then uses the host's runc. Without this the preflight blocks with
+    # runtime-runc-collision.
+    runtimeExcludePaths: ["/usr/bin/runc"]
+
+    # The host runs ufw with default-deny incoming and routed. Without this the pods cannot reach the API
+    # server (Flux, node feature discovery and the GPU Operator crash-loop); the preflight warns with
+    # [ufw-active]. The operator only ADDS rules, each tagged with the comment cnlab-provisioner, and the
+    # teardown removes exactly those. Rehearsed with Cilium and with these defaults.
+    firewall:
+      manage: true
+      # podToHostPorts: [6443, 10250]
+      # apiServerCIDRs: ["198.51.100.0/24"]
+
+    # Optional: more units / files to protect (added to the defaults: docker, containerd,
+    # nvidia-fabricmanager, nvidia-dcgm, nvidia-persistenced, ssh and the Docker, containerd, NVIDIA
+    # toolkit, CDI, ufw and sshd configuration).
+    # protectedServices: ["my-job-runner.service"]
+    # protectedFiles: ["/etc/my-site/*.conf"]
+
+    # Optional: only disk-low, gpu-allowlist-busy, existing-config-files and kubectl-shadowed can be
+    # acknowledged; every other blocking finding can never be overridden.
+    # acknowledgedFindings: ["disk-low"]
+
+    # Optional: PackageVariants that are not created. The GPU Operator variant IS created, with the
+    # driver, container toolkit, device plugin, MIG manager and DCGM forced off, so the host's own
+    # driver and NVIDIA runtimes stay in charge. For a first, cautious pass you can skip it:
+    # skipPackageVariants: ["gpu-operator-variant"]
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: hallym-dgx-ssh
+  namespace: default
+type: Opaque
+stringData:
+  ssh-privatekey: "CHANGE_ME" # the raw private key; or use `password` with passwordSecretRef above
+---
+# Registry credentials for the cnlab-runtime package (ghcr.io). Create it with kubectl instead of a file:
+#   kubectl -n default create secret generic cnlab-runtime-registry \
+#     --from-literal=username=<github user> --from-file=token=<file holding a read:packages token>
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cnlab-runtime-registry
+  namespace: default
+type: Opaque
+stringData:
+  username: "CHANGE_ME"
+  token: "CHANGE_ME"
