@@ -999,7 +999,7 @@ EOF`,
 	// ── Phase 12: NFS provisioner ─────────────────────────────────────────────────
 	if startPhase <= CPPhaseNFSProvisioner {
 		if err := installNFSProvisioner(client, nodeIP); err != nil {
-			return "", fmt.Errorf("Longhorn or NFS provisioner installation failed: %w", err)
+			return "", fmt.Errorf("longhorn or NFS provisioner installation failed: %w", err)
 		}
 		if onPhaseComplete != nil {
 			onPhaseComplete(CPPhaseNFSProvisioner)
@@ -1119,6 +1119,7 @@ func extractJoinCommand(stdout string) (string, error) {
 	return "", fmt.Errorf("kubeadm output contains no 'kubeadm join' line")
 }
 
+//nolint:staticcheck // Preserve the exported function's existing result order.
 func JoinWorkerNode(client *sshhelper.Client, cpClient *sshhelper.Client, cluster *infrav1.RemoteCluster, joinCmd string, clusterParent *infrav1.RemoteCluster, startPhase int, onPhaseComplete func(int), runtimeCfg pkgruntime.Config) (error, string) {
 	log.Printf("Joining worker node %s to cluster %s", cluster.Spec.Host, cluster.Spec.ClusterName)
 

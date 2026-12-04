@@ -1002,7 +1002,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 	// All provisioning commands require sudo in a non-interactive SSH session
 	// (no TTY), so the node must have NOPASSWD configured for the SSH user.
 	if out, err := ssh.Run(sshClient, "sudo -n true"); err != nil {
-		sshClient.Conn.Close()
+		_ = sshClient.Conn.Close()
 		return r.failNodeProvision(ctx, np, fmt.Sprintf(
 			"passwordless sudo check failed — configure NOPASSWD for the SSH user on this node "+
 				"(e.g. echo '<user> ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/nopasswd): %v\nOutput: %s",
@@ -1012,7 +1012,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 
 	netConfig, err := r.requireNetConfig(ctx, np)
 	if err != nil {
-		sshClient.Conn.Close()
+		_ = sshClient.Conn.Close()
 		log.Info("No NodeProvisionNetConfig ready yet; requeueing")
 		return ctrl.Result{RequeueAfter: requeueShort}, nil
 	}
@@ -1023,7 +1023,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 		r.setPhaseStatus(np, mlv1alpha1.NodeProvisionPhaseConfiguringVPN, "Configuring WireGuard VPN", 15)
 		if err := r.Status().Update(ctx, np); err != nil {
 			if ferr := r.Get(ctx, types.NamespacedName{Name: np.Name, Namespace: np.Namespace}, np); ferr != nil {
-				sshClient.Conn.Close()
+				_ = sshClient.Conn.Close()
 				return r.failNodeProvision(ctx, np, fmt.Sprintf("re-fetching NodeProvision after status conflict: %v", ferr))
 			}
 		}
@@ -1033,7 +1033,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 	if !np.Spec.DisableVPN {
 		vpnServerClient, err = r.getVPNServerSSHClient(ctx, netConfig)
 		if err != nil {
-			sshClient.Conn.Close()
+			_ = sshClient.Conn.Close()
 			return r.failNodeProvision(ctx, np, fmt.Sprintf("connecting to VPN server: %v", err))
 		}
 	}
@@ -1047,7 +1047,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 	r.setPhaseStatus(np, mlv1alpha1.NodeProvisionPhaseBootstrapping, "Installing packages and joining cluster (background)", 25)
 	if err := r.Status().Update(ctx, np); err != nil {
 		if ferr := r.Get(ctx, types.NamespacedName{Name: np.Name, Namespace: np.Namespace}, np); ferr != nil {
-			sshClient.Conn.Close() //nolint:errcheck
+			_ = sshClient.Conn.Close()
 			closeVPNClient()
 			// Unlike the Validating/ConfiguringVPN cases above, ConfiguringVPN was
 			// already successfully persisted at this point (the Status().Update
@@ -1065,7 +1065,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 	// within the reconcile context (which has a proper timeout and client).
 	runtimeCfg, err := r.resolveCnlabRuntimeConfig(ctx, netConfig.Spec.SoftwareConfig, netConfig.Namespace)
 	if err != nil {
-		sshClient.Conn.Close() //nolint:errcheck
+		_ = sshClient.Conn.Close()
 		closeVPNClient()
 		return r.failNodeProvision(ctx, np, fmt.Sprintf("resolving cnlab-runtime config: %v", err))
 	}
@@ -1091,7 +1091,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 	reportStep := func(step string) { r.onPremProgress.Store(key, step) }
 
 	go func() {
-		defer sshClient.Conn.Close()
+		defer func() { _ = sshClient.Conn.Close() }()
 		defer closeVPNClient()
 		defer cancel()
 		// Do NOT delete from onPremJobs here. The map entry must remain
@@ -1439,7 +1439,7 @@ func (r *NodeProvisionReconciler) reconcileJoining(ctx context.Context, np *mlv1
 					log.Error(cmdErr, "GPU CDI configuration step failed (continuing)", "output", out)
 				}
 			}
-			sshClient.Conn.Close()
+			_ = sshClient.Conn.Close()
 			log.Info("GPU CDI configured on node", "node", found.Name)
 		}
 	}
@@ -2219,7 +2219,7 @@ func (r *NodeProvisionReconciler) resetOnPremNodeViaSSH(ctx context.Context, np 
 			"err", err)
 		return false
 	}
-	defer sshClient.Conn.Close()
+	defer func() { _ = sshClient.Conn.Close() }()
 
 	if out, err := ssh.Run(sshClient, buildNodeResetScript(!wireGuardProvisioned(np))); err != nil {
 		log.Error(err, "on-prem node reset script reported errors (continuing)", "output", redactSecrets(out))
@@ -2958,7 +2958,7 @@ func (r *NodeProvisionReconciler) syncRuntimeCredentials(ctx context.Context, np
 		log.Error(err, "opening SSH connection for credential sync (will retry)")
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
-	defer sshClient.Conn.Close() //nolint:errcheck
+	defer func() { _ = sshClient.Conn.Close() }()
 
 	// The token goes through a private (0600) temp file and into oras via stdin so
 	// it never appears as a command-line argument of oras. Every interpolated

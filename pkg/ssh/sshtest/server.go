@@ -115,12 +115,12 @@ func (s *Server) Dial(t testing.TB) *cryptossh.Client {
 }
 
 func (s *Server) serve(nc net.Conn, cfg *cryptossh.ServerConfig) {
-	defer nc.Close()
+	defer func() { _ = nc.Close() }()
 	conn, chans, reqs, err := cryptossh.NewServerConn(nc, cfg)
 	if err != nil {
 		return
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	go func() {
 		for r := range reqs {
 			if r.WantReply {
@@ -165,7 +165,12 @@ func (s *Server) session(ch cryptossh.Channel, reqs <-chan *cryptossh.Request) {
 		case "signal":
 			var p struct{ Signal string }
 			if err := cryptossh.Unmarshal(r.Payload, &p); err == nil && cmd != nil && cmd.Process != nil {
-				if sig, ok := map[string]syscall.Signal{"KILL": syscall.SIGKILL, "TERM": syscall.SIGTERM, "INT": syscall.SIGINT}[p.Signal]; ok {
+				signals := map[string]syscall.Signal{
+					"KILL": syscall.SIGKILL,
+					"TERM": syscall.SIGTERM,
+					"INT":  syscall.SIGINT,
+				}
+				if sig, ok := signals[p.Signal]; ok {
 					_ = cmd.Process.Signal(sig) // only the direct child, like sshd
 				}
 			}
@@ -186,7 +191,7 @@ func run(ch cryptossh.Channel, c *exec.Cmd) {
 	stdout, _ := c.StdoutPipe()
 	stderr, _ := c.StderrPipe()
 	if err := c.Start(); err != nil {
-		fmt.Fprintf(ch.Stderr(), "start: %v\n", err)
+		_, _ = fmt.Fprintf(ch.Stderr(), "start: %v\n", err)
 		sendExit(ch, 127)
 		_ = ch.Close()
 		return

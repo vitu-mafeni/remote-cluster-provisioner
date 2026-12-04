@@ -491,13 +491,29 @@ that can change after a reboot, prefer UUIDs, which the allow-list requires anyw
 
 #### Exposing GPUs to the platform (PreserveExisting)
 
-The install leaves the vGPU plugin off. Two independent, deliberate switches decide what the platform may use; the operator
+The install leaves the vGPU plugin off on the shared host. Two independent, deliberate switches decide what the platform may use; the operator
 changes neither after the install.
 
 | Switch | Where | Effect |
 |---|---|---|
 | the node label `gpu=on` | `kubectl label node <node> gpu=on` | starts the Volcano vGPU device plugin (its nodeSelector is `gpu: "on"`) |
-| the allow-list function | the mutator `preserve-existing-vgpu-allowlist` in the PackageVariant `volcano-vgpu-device-plugin-variant` (management cluster) | limits the plugin to `spec.safety.gpuAllowList` (`NVIDIA_VISIBLE_DEVICES` and `privileged: false` on the plugin and its monitor) |
+| the allow-list function | the mutator `preserve-existing-vgpu-allowlist` in the PackageVariant `volcano-vgpu-device-plugin-variant` (management cluster) | limits the shared-host plugin to `spec.safety.gpuAllowList` (`NVIDIA_VISIBLE_DEVICES` and `privileged: false` on the plugin and its monitor) |
+
+The same function generates a second HelmRelease for AWS and GCP GPU workers
+added through `NodeProvision`. Its DaemonSet targets GPU workers with the
+cloud provider label and excludes nodes marked for restricted GPU exposure.
+It exposes all GPUs attached to each cloud VM. The shared-host DaemonSet
+excludes AWS and GCP workers.
+
+In a PreserveExisting cluster, the GPU Operator's driver and toolkit installers
+are disabled cluster-wide. Select a GPU-ready image via `spec.awsConfig.ami`
+or `spec.gcpConfig.sourceImage` with a working NVIDIA driver, container toolkit,
+and the CRI-O runtime handler required by the Volcano chart (typically
+`nvidia-legacy`). For an already deployed allow list,
+regenerate the core PackageVariants by removing the control-plane
+`RemoteCluster` annotations `infra.dcn.ssu.ac.kr/core-variants-created` and
+`infra.dcn.ssu.ac.kr/package-variants-created` after upgrading the controller.
+Approve the resulting Porch package revision so Flux can install the cloud release.
 
 **Allow-listed GPUs only:** label the node, nothing else. **All GPUs of the host:**
 

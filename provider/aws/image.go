@@ -88,9 +88,13 @@ func instanceArchitectures(ctx context.Context, api ec2ImageAPI, instanceType st
 		}
 		return nil
 	}
-	var archs []string
-	for _, a := range out.InstanceTypes[0].ProcessorInfo.SupportedArchitectures {
-		archs = append(archs, string(a))
+	supported := out.InstanceTypes[0].ProcessorInfo.SupportedArchitectures
+	if len(supported) == 0 {
+		return nil
+	}
+	archs := make([]string, len(supported))
+	for i, a := range supported {
+		archs[i] = string(a)
 	}
 	return archs
 }

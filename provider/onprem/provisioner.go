@@ -746,9 +746,13 @@ func readVPNServerAddresses(ctx context.Context, vpnServerClient *sshhelper.Clie
 	if err != nil {
 		return nil, fmt.Errorf("reading VPN server wg0 address: %w", err)
 	}
-	var addrs []string
-	for _, m := range ipv4AddrLineR.FindAllStringSubmatch(out, -1) {
-		addrs = append(addrs, m[1])
+	matches := ipv4AddrLineR.FindAllStringSubmatch(out, -1)
+	if len(matches) == 0 {
+		return nil, nil
+	}
+	addrs := make([]string, len(matches))
+	for i, m := range matches {
+		addrs[i] = m[1]
 	}
 	return addrs, nil
 }

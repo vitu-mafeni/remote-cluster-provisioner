@@ -108,7 +108,6 @@ func TestReconcileVPNMode_ControlPlaneAndConsistentWorkersUntouched(t *testing.T
 		rc("w-orphan-novpn", "worker", true), // no control-plane found is a no-op too
 	}
 	for _, node := range cases {
-		node := node
 		objs := []client.Object{node}
 		switch node.Name {
 		case "w-vpn":

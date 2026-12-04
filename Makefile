@@ -62,10 +62,7 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
-# TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
 # The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
-# CertManager is installed by default; skip with:
-# - CERT_MANAGER_INSTALL_SKIP=true
 KIND_CLUSTER ?= remote-cluster-provisioner-test-e2e
 
 .PHONY: setup-test-e2e
@@ -74,18 +71,27 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 		echo "Kind is not installed. Please install Kind manually."; \
 		exit 1; \
 	}
-	@case "$$($(KIND) get clusters)" in \
-		*"$(KIND_CLUSTER)"*) \
-			echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation." ;; \
-		*) \
-			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
-			$(KIND) create cluster --name $(KIND_CLUSTER) ;; \
-	esac
+	@clusters="$$($(KIND) get clusters)" || exit $$?; \
+	if printf '%s\n' "$$clusters" | grep -Fxq "$(KIND_CLUSTER)"; then \
+		echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation."; \
+	else \
+		$(KIND) create cluster --name "$(KIND_CLUSTER)" --wait 2m; \
+	fi
 
 .PHONY: test-e2e
-test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
-	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -tags=e2e ./test/e2e/ -v -ginkgo.v
-	$(MAKE) cleanup-test-e2e
+test-e2e: manifests generate vet ## Run the e2e tests against an isolated Kind cluster.
+	@set -eu; \
+	KUBECONFIG="$$(mktemp)"; export KUBECONFIG; \
+	cleanup() { \
+		status=$$?; \
+		$(MAKE) cleanup-test-e2e || { if [ "$$status" -eq 0 ]; then status=1; fi; }; \
+		rm -f "$$KUBECONFIG"; \
+		exit "$$status"; \
+	}; \
+	trap cleanup EXIT; \
+	$(MAKE) setup-test-e2e; \
+	$(KIND) export kubeconfig --name "$(KIND_CLUSTER)"; \
+	KIND="$(KIND)" KIND_CLUSTER="$(KIND_CLUSTER)" go test -count=1 -tags=e2e ./test/e2e/ -v -ginkgo.v
 
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
@@ -93,11 +99,11 @@ cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
-	$(GOLANGCI_LINT) run
+	$(GOLANGCI_LINT) run --build-tags=e2e --timeout=10m
 
 .PHONY: lint-fix
 lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
-	$(GOLANGCI_LINT) run --fix
+	$(GOLANGCI_LINT) run --build-tags=e2e --timeout=10m --fix
 
 .PHONY: lint-config
 lint-config: golangci-lint ## Verify golangci-lint linter configuration

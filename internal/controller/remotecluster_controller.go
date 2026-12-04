@@ -84,6 +84,8 @@ type RemoteClusterReconciler struct {
 }
 
 const (
+	workerFinalizeComplete = "none"
+
 	remoteClusterFinalizer = "infra.dcn.ssu.ac.kr/remotecluster-finalizer"
 	remoteClusterLabelKey  = "infra.dcn.ssu.ac.kr/remotecluster"
 
@@ -833,7 +835,7 @@ func (r *RemoteClusterReconciler) reconcileWorker(
 	// Provisioning with its IP never recorded or its node unlabelled.
 	pending := nodeIP
 	if pending == "" {
-		pending = "none"
+		pending = workerFinalizeComplete
 	}
 	if err := r.patchAnnotations(ctx, cluster, map[string]string{
 		annotationWorkerJoined:             "true",
@@ -1115,7 +1117,8 @@ func defaultString(s, fallback string) string {
 	return s
 }
 
-func (r *RemoteClusterReconciler) handleCreateUpdateNodeProvisionConfig( //nolint:unparam
+//nolint:unparam // The callers currently share the create path.
+func (r *RemoteClusterReconciler) handleCreateUpdateNodeProvisionConfig(
 	ctx context.Context,
 	cluster *infrav1.RemoteCluster,
 	clusterParent *infrav1.RemoteCluster,

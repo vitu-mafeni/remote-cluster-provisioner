@@ -66,7 +66,7 @@ func NFSServerFromJoinCommand(joinCmd string) string {
 // CNLAB_FSTAB override the mount point and fstab path (tests only). An empty or
 // invalid server yields "" (nothing to do).
 func CheckpointStorageMountSnippet(server, sudo string) string {
-	if server == "" || !(net.ParseIP(server) != nil || nfsHostnameRE.MatchString(server)) {
+	if server == "" || (net.ParseIP(server) == nil && !nfsHostnameRE.MatchString(server)) {
 		return ""
 	}
 	src := server

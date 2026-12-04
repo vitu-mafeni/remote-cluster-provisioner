@@ -52,7 +52,7 @@ const (
 	// annotationWorkerFinalizePending holds the worker's node IP between the
 	// moment the join succeeded and the moment the worker's Ready status and the
 	// control-plane's usedIPAddresses entry have both been recorded, so a failure
-	// in between is retried instead of being lost. The value "none" means there is
+	// in between is retried instead of being lost. The value workerFinalizeComplete means there is
 	// no IP to record.
 	annotationWorkerFinalizePending = "infra.dcn.ssu.ac.kr/worker-finalize-pending"
 
@@ -531,7 +531,7 @@ func (r *RemoteClusterReconciler) finalizeWorkerJoin(
 	}
 
 	pending := cluster.Annotations[annotationWorkerFinalizePending]
-	if pending != "" && pending != "none" {
+	if pending != "" && pending != workerFinalizeComplete {
 		if _, err := r.handleCreateUpdateNodeProvisionConfig(ctx, cluster, clusterParent, sshClientCP, pending, "update"); err != nil {
 			return fmt.Errorf("updating NodeProvisionNetConfig with used IP: %w", err)
 		}

@@ -54,7 +54,9 @@ func hostKeyCallback() cryptossh.HostKeyCallback {
 		return cb
 	}
 	insecureHostKeyWarning.Do(func() {
-		log.Printf("WARNING: SSH host keys are NOT verified (%s is not set); connections are open to man-in-the-middle attacks. Set %s to an OpenSSH known_hosts file to enable verification.", KnownHostsEnv, KnownHostsEnv)
+		log.Printf("WARNING: SSH host keys are NOT verified (%s is not set); "+
+			"connections are open to man-in-the-middle attacks. "+
+			"Set %s to an OpenSSH known_hosts file to enable verification.", KnownHostsEnv, KnownHostsEnv)
 	})
 	return cryptossh.InsecureIgnoreHostKey()
 }
@@ -68,11 +70,14 @@ var (
 // that authenticate that key (RSA keys can be presented with three signature
 // algorithms; every type may also arrive as an OpenSSH certificate).
 var hostKeyAlgorithmsByType = map[string][]string{
-	cryptossh.KeyAlgoED25519:    {cryptossh.KeyAlgoED25519, cryptossh.CertAlgoED25519v01},
-	cryptossh.KeyAlgoECDSA256:   {cryptossh.KeyAlgoECDSA256, cryptossh.CertAlgoECDSA256v01},
-	cryptossh.KeyAlgoECDSA384:   {cryptossh.KeyAlgoECDSA384, cryptossh.CertAlgoECDSA384v01},
-	cryptossh.KeyAlgoECDSA521:   {cryptossh.KeyAlgoECDSA521, cryptossh.CertAlgoECDSA521v01},
-	cryptossh.KeyAlgoRSA:        {cryptossh.KeyAlgoRSASHA512, cryptossh.KeyAlgoRSASHA256, cryptossh.KeyAlgoRSA, cryptossh.CertAlgoRSASHA512v01, cryptossh.CertAlgoRSASHA256v01, cryptossh.CertAlgoRSAv01},
+	cryptossh.KeyAlgoED25519:  {cryptossh.KeyAlgoED25519, cryptossh.CertAlgoED25519v01},
+	cryptossh.KeyAlgoECDSA256: {cryptossh.KeyAlgoECDSA256, cryptossh.CertAlgoECDSA256v01},
+	cryptossh.KeyAlgoECDSA384: {cryptossh.KeyAlgoECDSA384, cryptossh.CertAlgoECDSA384v01},
+	cryptossh.KeyAlgoECDSA521: {cryptossh.KeyAlgoECDSA521, cryptossh.CertAlgoECDSA521v01},
+	cryptossh.KeyAlgoRSA: {
+		cryptossh.KeyAlgoRSASHA512, cryptossh.KeyAlgoRSASHA256, cryptossh.KeyAlgoRSA,
+		cryptossh.CertAlgoRSASHA512v01, cryptossh.CertAlgoRSASHA256v01, cryptossh.CertAlgoRSAv01,
+	},
 	cryptossh.KeyAlgoSKED25519:  {cryptossh.KeyAlgoSKED25519, cryptossh.CertAlgoSKED25519v01},
 	cryptossh.KeyAlgoSKECDSA256: {cryptossh.KeyAlgoSKECDSA256, cryptossh.CertAlgoSKECDSA256v01},
 }

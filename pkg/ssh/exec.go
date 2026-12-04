@@ -164,7 +164,7 @@ func killRemote(client *Client, runID string) {
 	if err != nil {
 		return
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	done := make(chan struct{})
 	go func() {
 		_ = s.Run(bashC(killRemoteScript(runID)))
@@ -184,7 +184,7 @@ func runSession(ctx context.Context, client *Client, cmd string, stdout, stderr 
 	if err != nil {
 		return err
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	session.Stdin = strings.NewReader(cmd)
 	session.Stdout = stdout

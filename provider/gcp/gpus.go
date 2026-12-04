@@ -157,7 +157,7 @@ func (g *gpuModel) validCounts() string {
 		by[s.Count] = append(by[s.Count], s.MachineType)
 	}
 	sort.Ints(keys)
-	var parts []string
+	parts := make([]string, 0, len(keys))
 	for _, k := range keys {
 		parts = append(parts, fmt.Sprintf("%d GPU(s): %s", k, strings.Join(by[int32(k)], ", ")))
 	}

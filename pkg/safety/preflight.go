@@ -118,7 +118,7 @@ func requiredPorts(nodeType string) []int {
 // RequiredFirewallRules lists the ufw rules a node with an active ufw needs,
 // as the arguments of `ufw`.
 func RequiredFirewallRules(p Params) []string {
-	var rules []string
+	rules := make([]string, 0, len(p.PodToHostPorts)+1+len(p.APIServerCIDRs))
 	for _, port := range p.PodToHostPorts {
 		rules = append(rules, fmt.Sprintf("allow from %s to any port %d proto tcp", p.PodSubnet, port))
 	}
@@ -316,7 +316,7 @@ func Evaluate(f Facts, p Params) []Finding {
 // Blocking returns the findings that stop provisioning: blocks that the spec
 // does not acknowledge. Only ackable blocks can be acknowledged.
 func Blocking(findings []Finding, p Params) []Finding {
-	var out []Finding
+	var out []Finding //nolint:prealloc // Preserve a nil slice when no findings block provisioning.
 	for _, f := range findings {
 		if f.Severity != SeverityBlock {
 			continue

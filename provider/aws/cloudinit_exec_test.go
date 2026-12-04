@@ -12,8 +12,6 @@ import (
 
 // joinSection returns the kubeadm-join part of the rendered bootstrap script (the
 // span between the BEGIN/END markers) so it can be EXECUTED in isolation.
-func joinSection(t *testing.T) string { return joinSectionFor(t, "1.35.0") }
-
 // joinSectionFor is joinSection for a Kubernetes version.
 func joinSectionFor(t *testing.T, version string) string {
 	t.Helper()

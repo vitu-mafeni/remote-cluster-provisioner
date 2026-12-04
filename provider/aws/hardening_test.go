@@ -127,7 +127,9 @@ type fakeDescribe struct {
 func (f *fakeDescribe) DescribeInstances(_ context.Context, in *ec2.DescribeInstancesInput, _ ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
 	i := 0
 	if in.NextToken != nil {
-		fmt.Sscanf(*in.NextToken, "p%d", &i)
+		if _, err := fmt.Sscanf(*in.NextToken, "p%d", &i); err != nil {
+			return nil, err
+		}
 	}
 	f.calls++
 	return f.pages[i], nil
@@ -219,16 +221,27 @@ func TestSleepCtxReturnsOnCancel(t *testing.T) {
 func TestCredentialManagerKeyLockIsPerKey(t *testing.T) {
 	m := NewCredentialManager(nil, testLogger())
 	a, b := credKey{"ns", "a", "r"}, credKey{"ns", "b", "r"}
-	if m.keyLock(a) != m.keyLock(a) {
+	sameKey := m.keyLock(a)
+	if sameKey != m.keyLock(a) {
 		t.Error("same key must share one mutex")
 	}
-	if m.keyLock(a) == m.keyLock(b) {
+	if sameKey == m.keyLock(b) {
 		t.Error("different keys must not share a mutex")
 	}
 	var wg sync.WaitGroup
+	count := 0
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
-		go func() { defer wg.Done(); m.keyLock(a).Lock(); m.keyLock(a).Unlock() }()
+		go func() {
+			defer wg.Done()
+			lock := m.keyLock(a)
+			lock.Lock()
+			count++
+			lock.Unlock()
+		}()
 	}
 	wg.Wait()
+	if count != 10 {
+		t.Errorf("completed %d critical sections, want 10", count)
+	}
 }

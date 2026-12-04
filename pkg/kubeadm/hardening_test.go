@@ -122,7 +122,7 @@ func TestInsecureRegistriesConfStepExplicitAndDerived(t *testing.T) {
 			t.Errorf("%s must appear exactly once:\n%s", h, step)
 		}
 	}
-	if i, j, k := strings.Index(step, "10-0-0-5-8080"), strings.Index(step, "harbor-example-com-30002"), strings.Index(step, "zeta-local-5000"); !(i < j && j < k) {
+	if i, j, k := strings.Index(step, "10-0-0-5-8080"), strings.Index(step, "harbor-example-com-30002"), strings.Index(step, "zeta-local-5000"); i >= j || j >= k {
 		t.Errorf("hosts must be sorted:\n%s", step)
 	}
 
