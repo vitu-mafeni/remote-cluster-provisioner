@@ -304,6 +304,8 @@ metadata:
 spec:
   clusterName: ml-cluster        # shared across every node in this logical cluster
   host: 192.168.3.234
+  # Optional IP advertised by an external HTTPS reverse proxy:
+  # userFacingIP: 203.0.113.10
   port: "22"
   user: ubuntu
   nodeInfo:
@@ -351,6 +353,19 @@ Key fields to get right:
   password.
 - **`vpnConfig.ip`** — once set, the controller talks to the node over its VPN IP instead of
   `spec.host`, which keeps working even after the node moves onto a different network path.
+- **`userFacingIP`** (optional) — IPv4 address users enter to reach the platform over HTTPS.
+  Set it on the control-plane `RemoteCluster`. When set, kubeadm installs and configures Nginx
+  on the control-plane host, and the GitOps package receives it as `SITE_IP` (and `spec.host`
+  as `NODE_IP`); browser-facing platform URLs use the HTTPS proxy origins.
+  `platformVariables` can override the computed setter values. This does not change `spec.host`,
+  SSH, kubelet/API-server addresses, or the NFS server address. Nginx proxies to the resolved
+  control-plane node IP, which can differ from `userFacingIP`. The installer creates a
+  self-signed certificate with the configured IP in its subject alternative names; browsers
+  will warn until that certificate is trusted or replaced by an organization-issued certificate
+  at `/etc/nginx/tls/platform.crt` and `/etc/nginx/tls/platform.key`. The replacement certificate
+  must include the configured IP as an IP SAN. Changing or clearing `userFacingIP` on a Ready
+  cluster updates or removes the provisioner-managed proxy config. This host modification is not
+  supported with `spec.safety.mode: PreserveExisting`.
 - **`disableVPN`** (default `false`) — run the **whole cluster** without WireGuard, when
   `spec.host` is a public (or otherwise directly routable) IP that is fully reachable by the
   controller and by the other nodes. Set it on the **control-plane**; it decides for the cluster:
@@ -377,6 +392,50 @@ Key fields to get right:
   - Choose the mode when you create the cluster; switching an existing cluster is not supported.
 - **`gitConfig.enable`** — a **string** `"true"`/`"false"`, not a bare `true`/`false`. Only when
   `"true"` does the platform stack get deployed via GitOps.
+
+When `userFacingIP` is set, the provisioner-managed Nginx listeners and backend NodePorts are:
+
+| Nginx listener | Route | Kubernetes NodePort |
+|---|---|---:|
+| 80 | Redirect to HTTPS on 443 | — |
+| 443 | `/` portal | 30083 |
+| 443 | `/api/` | 30082 |
+| 443 | `/realms/`, `/resources/` | 30090 |
+| 443 | `/hub/`, `/user/`, `/services/` | 30080 |
+| 8443 | Advanced Monitoring | 30802 |
+| 8444 | Harbor | 30728 |
+| 8445 | Grafana | 32300 |
+| 8446 | Prometheus | 30828 |
+| 8447 | Alertmanager | 31901 |
+| 8448 | HAMi UI | 31004 |
+| 8450 | Keycloak administration | 30090 |
+
+These are site-specific NodePort mappings; verify the deployed Services before using them.
+Nginx listens on TCP 80, 443, 8443–8448, and 8450, while upstream connections use the
+NodePorts above. Allow inbound access to those listener ports through the host and network
+firewalls; the control-plane must also be able to reach its own NodePorts. Native workspace SSH
+uses separately allocated TCP NodePorts; it does not pass through these HTTPS listeners.
+
+On kubeadm-managed nodes, the provisioner adds tagged UFW rules when UFW is installed and
+active. On the control plane with `userFacingIP`, it adds:
+
+```sh
+sudo ufw allow 80/tcp comment 'cnlab-provisioner'
+sudo ufw allow 443/tcp comment 'cnlab-provisioner'
+sudo ufw allow 8443:8448/tcp comment 'cnlab-provisioner'
+sudo ufw allow 8450/tcp comment 'cnlab-provisioner'
+```
+
+On the control-plane and worker nodes it also adds
+`sudo ufw allow 30000:32767/tcp comment 'cnlab-provisioner'` for native workspace SSH
+NodePorts. This opens the full TCP NodePort range, not just SSH-specific services; restrict it
+at your network firewall if other NodePorts must not be externally reachable. UFW is not enabled
+or reconfigured by the provisioner. For `RemoteCluster` nodes in `PreserveExisting`, the
+NodePort rule is added only when `spec.safety.firewall.manage: true`. `NodeProvision` workers
+receive the NodePort rule during bootstrap. These are host UFW rules only; cloud security groups
+and other network firewalls must separately allow the NodePort range for direct access to cloud
+workers. The rules are additive and tagged; clearing `userFacingIP` removes the managed Nginx
+config but leaves the firewall rules in place.
 
 #### Provisioning a host that already runs workloads (`spec.safety`)
 
@@ -1697,6 +1756,7 @@ metrics endpoint on the controller Deployment.
 |---|---|---|
 | `clusterName` | string | Shared across every node (control-plane + workers) of one logical cluster |
 | `host` | string | LAN/public IP or hostname of the target node |
+| `userFacingIP` | string | Optional IPv4 address advertised through an external HTTPS proxy; distinct from the node address in `host` |
 | `port` | string | SSH port (e.g. `"22"`) |
 | `user` | string | SSH username |
 | `nodeInfo.nodeType` | string | `control-plane` \| `worker` |

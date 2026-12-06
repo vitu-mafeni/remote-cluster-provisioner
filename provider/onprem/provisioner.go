@@ -536,6 +536,11 @@ fi`); rerr != nil {
 	}
 	log.Printf("[%s] kubeadm join completed", nodeProvision.Name)
 
+	reportStep("allowing workspace SSH NodePorts through UFW")
+	if rerr := runStep("configuring workspace SSH UFW rule", 1, 1, kubeadm.WorkspaceSSHNodePortFirewallStep()); rerr != nil {
+		return fail(rerr)
+	}
+
 	// ============================================================
 	// Post-join: restart kubelet to ensure --node-ip is active
 	//

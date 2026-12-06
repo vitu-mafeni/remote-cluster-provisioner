@@ -34,6 +34,11 @@ type RemoteClusterSpec struct {
 	// +optional
 	ClusterName string `json:"clusterName"` // this has to be unique for each cluster, and will be used as the cluster name when provisioning, and also will be used as the parent cluster
 	Host        string `json:"host"`
+	// UserFacingIP is the IPv4 address exposed to users by an external HTTPS
+	// reverse proxy. It does not change the node address used for provisioning.
+	// +optional
+	// +kubebuilder:validation:Format=ipv4
+	UserFacingIP string `json:"userFacingIP,omitempty"`
 	// LocalPrimaryIP string    `json:"localPrimaryIP,omitempty"` // the primary IP of the local node that is used to connect to the remote cluster, this is used for VPN connection
 	VPNConfig VPNConfig `json:"vpnConfig,omitempty"`
 	Port      string    `json:"port"`

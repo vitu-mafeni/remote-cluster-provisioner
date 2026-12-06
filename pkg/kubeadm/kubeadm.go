@@ -616,6 +616,9 @@ func InitializeControlPlane(client *sshhelper.Client, cluster *infrav1.RemoteClu
 	safe := safety.Enabled(cluster)
 	var sp safety.Params
 	if safe {
+		if cluster.Spec.UserFacingIP != "" {
+			return "", fmt.Errorf("spec.userFacingIP requires installing Nginx and host TLS files, which is not supported with spec.safety.mode=%s", safety.ModePreserveExisting)
+		}
 		if sp, err = prepareSafety(client, cluster, startPhase); err != nil {
 			return "", err
 		}
@@ -667,6 +670,53 @@ func InitializeControlPlane(client *sshhelper.Client, cluster *infrav1.RemoteClu
 		postInitLabelCmd = strings.ReplaceAll(postInitLabelCmd, " gpu=on ", " ") + " && " + gpuAllowlistCmd(sp, "nodes --all")
 	}
 
+	cleanupSteps := []string{
+		// Kill background apt/dpkg processes that hold the lock on fresh nodes
+		// (unattended-upgrades, apt-daily) so subsequent apt-get calls do not hang.
+		"sudo systemctl stop unattended-upgrades apt-daily.service apt-daily-upgrade.service 2>/dev/null || true",
+		"sudo systemctl disable unattended-upgrades apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true",
+		"sudo flock /var/lib/dpkg/lock-frontend -w 120 true 2>/dev/null || true",
+		"sudo apt-get -y -f install 2>/dev/null || true",
+		"sudo dpkg --configure -a 2>/dev/null || true",
+		"sudo systemctl stop kubelet 2>/dev/null || true",
+		"sudo systemctl stop crio 2>/dev/null || true",
+		"sudo kubeadm reset -f --cri-socket=unix:///var/run/crio/crio.sock 2>/dev/null || true",
+		"sudo rm -rf /etc/cni/net.d 2>/dev/null || true",
+		// kubeadm reset does NOT remove CNI-created virtual interfaces. A stale
+		// flannel.1 (VXLAN) or cni0 (bridge) left over from a previous
+		// init/reset cycle causes the next flanneld to fail with "address already in use".
+		"sudo ip link delete flannel.1 2>/dev/null || true",
+		"sudo ip link delete cni0 2>/dev/null || true",
+		"sudo ip link delete kube-ipvs0 2>/dev/null || true",
+		// Remove cnlab-runtime so the CRI-O Install phase always performs a
+		// fresh install. dpkg --remove keeps config files in /etc/ but removes
+		// all binaries, ensuring crio/criu are reinstalled from the OCI artifact.
+		"sudo dpkg --remove cnlab-runtime 2>/dev/null || true",
+	}
+	postInitSteps := []string{
+		"kubectl taint nodes --all node-role.kubernetes.io/control-plane- || kubectl taint nodes --all node-role.kubernetes.io/master- || true",
+		postInitLabelCmd,
+	}
+	if !safe || sp.ManageFirewall {
+		postInitSteps = append(postInitSteps, ufwAllowRulesStep("allow 30000:32767/tcp"))
+	}
+	if cluster.Spec.UserFacingIP != "" {
+		edgeProxyStep, err := nginxEdgeProxyInstallStep(cluster.Spec.UserFacingIP, nodeIP)
+		if err != nil {
+			return "", err
+		}
+		cleanupSteps = append([]string{nginxEdgeProxyPreflightStep()}, cleanupSteps...)
+		postInitSteps = append(postInitSteps,
+			edgeProxyStep,
+			ufwAllowRulesStep(
+				"allow 80/tcp",
+				"allow 443/tcp",
+				"allow 8443:8448/tcp",
+				"allow 8450/tcp",
+			),
+		)
+	}
+
 	crioInstallSteps := pkgruntime.InstallSteps(runtimeCfg)
 	if s, err := insecureRegistriesConfStep(cluster.Spec.NodeInfo.SoftwareConfig); err != nil {
 		return "", fmt.Errorf("spec.nodeInfo.softwareConfig.%w", err)
@@ -683,30 +733,7 @@ func InitializeControlPlane(client *sshhelper.Client, cluster *infrav1.RemoteClu
 		// ── Phase 0: Cleanup ─────────────────────────────────────────────────────────
 		// Only runs on a fresh start (startPhase == 0).  Skipped on retries so that
 		// kubeadm reset does not undo work completed in earlier phases.
-		{Name: "Cleanup", Steps: []string{
-			// Kill background apt/dpkg processes that hold the lock on fresh nodes
-			// (unattended-upgrades, apt-daily) so subsequent apt-get calls do not hang.
-			"sudo systemctl stop unattended-upgrades apt-daily.service apt-daily-upgrade.service 2>/dev/null || true",
-			"sudo systemctl disable unattended-upgrades apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true",
-			"sudo flock /var/lib/dpkg/lock-frontend -w 120 true 2>/dev/null || true",
-			"sudo apt-get -y -f install 2>/dev/null || true",
-			"sudo dpkg --configure -a 2>/dev/null || true",
-			"sudo systemctl stop kubelet 2>/dev/null || true",
-			"sudo systemctl stop crio 2>/dev/null || true",
-			"sudo kubeadm reset -f --cri-socket=unix:///var/run/crio/crio.sock 2>/dev/null || true",
-			"sudo rm -rf /etc/cni/net.d 2>/dev/null || true",
-			// kubeadm reset does NOT remove CNI-created virtual interfaces. A stale
-			// flannel.1 (VXLAN) or cni0 (bridge) left over from a previous
-			// init/reset cycle causes the next flanneld to fail with
-			// "failed to set interface flannel.1 to UP state: address already in use".
-			"sudo ip link delete flannel.1 2>/dev/null || true",
-			"sudo ip link delete cni0 2>/dev/null || true",
-			"sudo ip link delete kube-ipvs0 2>/dev/null || true",
-			// Remove cnlab-runtime so the CRI-O Install phase always performs a
-			// fresh install. dpkg --remove keeps config files in /etc/ but removes
-			// all binaries, ensuring crio/criu are reinstalled from the OCI artifact.
-			"sudo dpkg --remove cnlab-runtime 2>/dev/null || true",
-		}},
+		{Name: "Cleanup", Steps: cleanupSteps},
 
 		// ── Phase 1: NFS server ──────────────────────────────────────────────────────
 		{Name: "NFS Server", Steps: []string{
@@ -852,10 +879,7 @@ printf '[Unit]\nAfter=crio.service\nRequires=crio.service\n' \
 			kubeadmInitSteps(kubeadmConfig, cgroupV1ConfigStep, cgroupV1PreflightArg)...)},
 
 		// ── Phase 8: Post-init ───────────────────────────────────────────────────────
-		{Name: "Post-Init", Steps: []string{
-			"kubectl taint nodes --all node-role.kubernetes.io/control-plane- || kubectl taint nodes --all node-role.kubernetes.io/master- || true",
-			postInitLabelCmd,
-		}},
+		{Name: "Post-Init", Steps: postInitSteps},
 
 		// ── Phase 9: CNI ─────────────────────────────────────────────────────────────
 		// This phase re-runs in full on every retry until "kubectl wait" below
@@ -1166,6 +1190,22 @@ func JoinWorkerNode(client *sshhelper.Client, cpClient *sshhelper.Client, cluste
 		crioInstallSteps = append(crioInstallSteps, s)
 	}
 
+	joinSteps := append([]string{
+		WorkerTimeSyncSnippet(joinCmd, "sudo"),
+		// The cluster-wide flannel DaemonSet will schedule a pod onto this
+		// node once it joins. Its cni-conf.json chains the "flannel" plugin
+		// (installed by flannel's own init container) with the standard
+		// "portmap" plugin, which flannel does NOT ship — without it CRI-O
+		// rejects the whole conflist as invalid and this node's kubelet
+		// reports NetworkPluginNotReady forever. Install the standard CNI
+		// plugins bundle here so portmap is already present before the
+		// flannel pod lands. Idempotent: skipped once portmap is present.
+		pkgruntime.CNIPluginsInstallScript(),
+	}, joinWorkerStepsFor(joinCmd, clean)...)
+	if !safe || sp.ManageFirewall {
+		joinSteps = append(joinSteps, ufwAllowRulesStep("allow 30000:32767/tcp"))
+	}
+
 	phases := []ProvisionPhase{
 		// ── Phase 0: Cleanup ─────────────────────────────────────────────────────────
 		// Only runs on a fresh start; skipped on retries so kubeadm reset does not
@@ -1263,18 +1303,7 @@ sudo systemctl restart crio || { sudo journalctl -xeu crio.service --no-pager >&
 		}},
 
 		// ── Phase 8: kubeadm join ─────────────────────────────────────────────────────
-		{Name: "kubeadm Join", Steps: append([]string{
-			WorkerTimeSyncSnippet(joinCmd, "sudo"),
-			// The cluster-wide flannel DaemonSet will schedule a pod onto this
-			// node once it joins. Its cni-conf.json chains the "flannel" plugin
-			// (installed by flannel's own init container) with the standard
-			// "portmap" plugin, which flannel does NOT ship — without it CRI-O
-			// rejects the whole conflist as invalid and this node's kubelet
-			// reports NetworkPluginNotReady forever. Install the standard CNI
-			// plugins bundle here so portmap is already present before the
-			// flannel pod lands. Idempotent: skipped once portmap is present.
-			pkgruntime.CNIPluginsInstallScript(),
-		}, joinWorkerStepsFor(joinCmd, clean)...)},
+		{Name: "kubeadm Join", Steps: joinSteps},
 	}
 	phases = append(phases, sharedStoragePhases(joinCmd)...)
 

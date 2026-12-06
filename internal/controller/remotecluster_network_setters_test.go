@@ -1,0 +1,175 @@
+package controller
+
+import (
+	"context"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+func TestMLPlatformNetworkSetters(t *testing.T) {
+	cluster := node("cp", "c1", "control-plane")
+	cluster.Spec.Host = "10.0.0.5"
+
+	tests := []struct {
+		name         string
+		userFacingIP string
+		want         map[string]string
+	}{
+		{
+			name: "legacy node URLs when no user-facing IP is set",
+			want: map[string]string{
+				"JUPYTERHUB_PUBLIC_URL":                 "http://10.0.0.5:30080",
+				"NEXT_PUBLIC_KC_URL":                    "http://10.0.0.5:30090",
+				"NEXT_PUBLIC_QUOTA_API":                 "http://10.0.0.5:30082",
+				"NEXT_PUBLIC_ADMIN_EXTERNAL_MONITORING": "http://10.0.0.5:30802/",
+				"EG_KERNELSPECS_NFS_SERVER":             "10.0.0.5",
+			},
+		},
+		{
+			name:         "HTTPS URLs with the configured site IP",
+			userFacingIP: "203.0.113.10",
+			want: map[string]string{
+				"SITE_IP":                               "203.0.113.10",
+				"NODE_IP":                               "10.0.0.5",
+				"JUPYTERHUB_PUBLIC_URL":                 "https://203.0.113.10",
+				"NEXT_PUBLIC_KC_URL":                    "https://203.0.113.10",
+				"NEXT_PUBLIC_QUOTA_API":                 "https://203.0.113.10/api",
+				"NEXT_PUBLIC_ADMIN_EXTERNAL_MONITORING": "https://203.0.113.10:8443/",
+				"EG_KERNELSPECS_NFS_SERVER":             "10.0.0.5",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cluster.Spec.UserFacingIP = tt.userFacingIP
+			if got := mlPlatformNetworkSetters(cluster); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("mlPlatformNetworkSetters() = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCreateOverlaysPassesUserFacingIPToPackageVariant(t *testing.T) {
+	cluster := node("cp", "c1", "control-plane")
+	cluster.Spec.Host = "10.0.0.5"
+	cluster.Spec.UserFacingIP = "203.0.113.10"
+	cluster.Spec.GitConfig.UpstreamPlatformRepo = "platform"
+	cluster.Spec.GitConfig.PackageRevision = "v1"
+	r := newTestReconciler(t)
+
+	if err := r.createOverlaysPlusPostInstallPackageVariants(context.Background(), cluster); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := getPV(t, r, "ml-system-variant-c1")
+	if !ok {
+		t.Fatal("expected ml-system PackageVariant")
+	}
+	mutators, found, err := unstructured.NestedSlice(got.Object, "spec", "pipeline", "mutators")
+	if err != nil || !found || len(mutators) == 0 {
+		t.Fatalf("expected apply-setters mutator, found=%v err=%v", found, err)
+	}
+	mutator, ok := mutators[0].(map[string]interface{})
+	if !ok {
+		t.Fatalf("unexpected mutator: %#v", mutators[0])
+	}
+	configMap, ok := mutator["configMap"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("unexpected apply-setters configMap: %#v", mutator["configMap"])
+	}
+
+	for key, want := range map[string]string{
+		"SITE_IP":                               "203.0.113.10",
+		"NODE_IP":                               "10.0.0.5",
+		"JUPYTERHUB_PUBLIC_URL":                 "https://203.0.113.10",
+		"NEXT_PUBLIC_KC_URL":                    "https://203.0.113.10",
+		"NEXT_PUBLIC_QUOTA_API":                 "https://203.0.113.10/api",
+		"NEXT_PUBLIC_ADMIN_EXTERNAL_MONITORING": "https://203.0.113.10:8443/",
+	} {
+		if got := configMap[key]; got != want {
+			t.Errorf("apply-setters %s = %v, want %q", key, got, want)
+		}
+	}
+}
+
+func TestReconcileReadyControlPlaneUpdatesUserFacingIP(t *testing.T) {
+	srv := startFakeSSH(t, func(string) (string, string, int) {
+		return "", "", 0
+	})
+	cluster := readyCP(srv)
+	cluster.Spec.UserFacingIP = "203.0.113.10"
+	cluster.Spec.GitConfig.UpstreamPlatformRepo = "platform"
+	cluster.Spec.GitConfig.PackageRevision = "v1"
+	cluster.Annotations[annotationNodeProvisionCreated] = "true"
+	cluster.Annotations[annotationCoreVariantsCreated] = "true"
+	cluster.Annotations[annotationPkgVariantsCreated] = "true"
+	cluster.Annotations[annotationPackageVariantsUserFacingIP] = "192.0.2.10"
+	cluster.Annotations[annotationNginxUserFacingIP] = "203.0.113.10"
+	cluster.Annotations[annotationJoinTokenRefreshedAt] = time.Now().UTC().Format(time.RFC3339)
+	r := newTestReconciler(t, cluster)
+
+	if _, err := r.Reconcile(context.Background(), reqFor(cluster)); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := getPV(t, r, "ml-system-variant-"+cluster.Spec.ClusterName)
+	if !ok {
+		t.Fatal("expected ml-system PackageVariant to be reconciled")
+	}
+	mutators, found, err := unstructured.NestedSlice(got.Object, "spec", "pipeline", "mutators")
+	if err != nil || !found || len(mutators) == 0 {
+		t.Fatalf("expected apply-setters mutator, found=%v err=%v", found, err)
+	}
+	mutator, ok := mutators[0].(map[string]interface{})
+	if !ok {
+		t.Fatalf("unexpected mutator: %#v", mutators[0])
+	}
+	configMap, ok := mutator["configMap"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("unexpected apply-setters configMap: %#v", mutator["configMap"])
+	}
+	if got := configMap["SITE_IP"]; got != "203.0.113.10" {
+		t.Errorf("SITE_IP setter = %v, want %q", got, "203.0.113.10")
+	}
+	if got := getRC(t, r, cluster.Name).Annotations[annotationPackageVariantsUserFacingIP]; got != "203.0.113.10" {
+		t.Errorf("recorded user-facing IP = %q, want %q", got, "203.0.113.10")
+	}
+}
+
+func TestSyncNginxEdgeProxyUpdatesAndRemovesManagedConfig(t *testing.T) {
+	srv := startFakeSSH(t, func(script string) (string, string, int) {
+		if strings.Contains(script, "ip -4 route get 1.1.1.1") {
+			return "1.1.1.1 via 10.0.0.1 dev eth0 src 10.0.0.5\n", "", 0
+		}
+		return "", "", 0
+	})
+	cluster := readyCP(srv)
+	cluster.Spec.UserFacingIP = "203.0.113.10"
+	r := newTestReconciler(t, sshSecretObj(), cluster)
+
+	if err := r.syncNginxEdgeProxy(context.Background(), cluster); err != nil {
+		t.Fatal(err)
+	}
+	if got := getRC(t, r, cluster.Name).Annotations[annotationNginxUserFacingIP]; got != "203.0.113.10" {
+		t.Fatalf("recorded Nginx IP = %q, want %q", got, "203.0.113.10")
+	}
+	if script := srv.find("nginx -t"); !strings.Contains(script, "server_name 203.0.113.10;") {
+		t.Fatalf("Nginx install script did not contain configured address:\n%s", script)
+	}
+
+	cluster.Spec.UserFacingIP = ""
+	if err := r.syncNginxEdgeProxy(context.Background(), cluster); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := getRC(t, r, cluster.Name).Annotations[annotationNginxUserFacingIP]; ok {
+		t.Fatal("Nginx address annotation should be removed when the field is cleared")
+	}
+	if script := srv.find(`sudo rm -f "$CONFIG"`); script == "" {
+		t.Fatal("expected managed Nginx config removal script to be sent over SSH")
+	}
+}

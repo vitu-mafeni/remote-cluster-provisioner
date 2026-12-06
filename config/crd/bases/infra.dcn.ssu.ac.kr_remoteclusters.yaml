@@ -368,6 +368,12 @@ spec:
                 type: object
               user:
                 type: string
+              userFacingIP:
+                description: |-
+                  UserFacingIP is the IPv4 address exposed to users by an external HTTPS
+                  reverse proxy. It does not change the node address used for provisioning.
+                format: ipv4
+                type: string
               vpnConfig:
                 description: LocalPrimaryIP string    `json:"localPrimaryIP,omitempty"`
                   // the primary IP of the local node that is used to connect to the

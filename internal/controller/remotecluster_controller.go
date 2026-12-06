@@ -103,6 +103,12 @@ const (
 	// annotationPkgVariantsCreated marks that PackageVariants have been successfully
 	// created for this control-plane cluster, so they are not re-created on every reconcile.
 	annotationPkgVariantsCreated = "infra.dcn.ssu.ac.kr/package-variants-created"
+	// annotationPackageVariantsUserFacingIP records the address used by the platform
+	// PackageVariant setters so edits can update the generated external URLs.
+	annotationPackageVariantsUserFacingIP = "infra.dcn.ssu.ac.kr/package-variants-user-facing-ip"
+	// annotationNginxUserFacingIP records the address last installed in the
+	// control-plane Nginx config, so edits can reconcile the proxy as well.
+	annotationNginxUserFacingIP = "infra.dcn.ssu.ac.kr/nginx-user-facing-ip"
 	// annotationWorkerJoined marks that this worker has already successfully joined its cluster.
 	annotationWorkerJoined = "infra.dcn.ssu.ac.kr/worker-joined"
 	// annotationLastCompletedPhaseCP / Worker persist the last successfully completed
@@ -349,6 +355,17 @@ func (r *RemoteClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				log.Error(err, "syncing local NodeProvisionNetConfig (non-fatal)")
 			}
 
+			if cluster.Annotations[annotationNginxUserFacingIP] != cluster.Spec.UserFacingIP {
+				if safety.Enabled(withEffectiveVPNMode(cluster)) {
+					return r.softFail(ctx, cluster, "NginxProxyUnsupportedInPreserveExisting",
+						fmt.Errorf("changing spec.userFacingIP requires modifying the host Nginx configuration, which is not supported with spec.safety.mode=%s", safety.ModePreserveExisting))
+				}
+				if err := r.syncNginxEdgeProxy(ctx, cluster); err != nil {
+					return r.softFail(ctx, cluster, "NginxProxySyncFailed", err)
+				}
+				r.clearConditions(ctx, cluster, "NginxProxyUnsupportedInPreserveExisting", "NginxProxySyncFailed")
+			}
+
 			// Refresh the kubeadm bootstrap token when due — best-effort, never
 			// blocks PackageVariant creation.  Always fall through so that a
 			// freshly-Ready cluster reaches reconcilePackageVariants on the same
@@ -388,7 +405,8 @@ func (r *RemoteClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 					"reason", err.Error())
 			}
 
-			if cluster.Annotations[annotationPkgVariantsCreated] == "true" {
+			if cluster.Annotations[annotationPkgVariantsCreated] == "true" &&
+				cluster.Annotations[annotationPackageVariantsUserFacingIP] == cluster.Spec.UserFacingIP {
 				// Schedule next wakeup for token renewal.
 				requeueAfter := tokenRequeueAfter(cluster)
 				log.Info("Cluster fully ready",
@@ -687,10 +705,18 @@ func (r *RemoteClusterReconciler) reconcilePackageVariants(ctx context.Context, 
 	}
 	r.clearConditions(ctx, cluster, "OverlayPackageVariantsFailed")
 
-	if err := r.patchAnnotation(ctx, cluster, annotationPkgVariantsCreated, "true"); err != nil {
+	if err := r.patchAnnotations(ctx, cluster, map[string]string{
+		annotationPkgVariantsCreated:          "true",
+		annotationPackageVariantsUserFacingIP: cluster.Spec.UserFacingIP,
+	}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("marking package-variants as created: %w", err)
 	}
 	ensureAnnotations(cluster)[annotationPkgVariantsCreated] = "true"
+	if cluster.Spec.UserFacingIP == "" {
+		delete(ensureAnnotations(cluster), annotationPackageVariantsUserFacingIP)
+	} else {
+		ensureAnnotations(cluster)[annotationPackageVariantsUserFacingIP] = cluster.Spec.UserFacingIP
+	}
 
 	// Annotation-only writes never wake the controller (GenerationChangedPredicate),
 	// so schedule the next wake-up for the bootstrap-token renewal explicitly.
@@ -1816,6 +1842,43 @@ func (r *RemoteClusterReconciler) fail(
 		"attempt", attempts,
 		"maxRetries", maxProvisionRetries)
 	return ctrl.Result{RequeueAfter: time.Minute}, nil
+}
+
+func (r *RemoteClusterReconciler) syncNginxEdgeProxy(ctx context.Context, cluster *infrav1.RemoteCluster) error {
+	sshCtx, cancel := context.WithTimeout(ctx, sshOperationTimeout)
+	defer cancel()
+
+	sshClient, err := r.getSSHClient(sshCtx, cluster)
+	if err != nil {
+		return fmt.Errorf("connecting to sync the Nginx HTTPS edge proxy: %w", err)
+	}
+	defer func() { _ = sshClient.Conn.Close() }()
+
+	if cluster.Spec.UserFacingIP == "" {
+		if err := kubeadm.RemoveEdgeProxy(sshClient); err != nil {
+			return err
+		}
+	} else {
+		nodeIP, err := kubeadm.ResolveNodeIP(sshClient, withEffectiveVPNMode(cluster))
+		if err != nil {
+			return fmt.Errorf("resolving control-plane node IP for the Nginx HTTPS edge proxy: %w", err)
+		}
+		if err := kubeadm.ConfigureEdgeProxy(sshClient, cluster, nodeIP); err != nil {
+			return err
+		}
+	}
+
+	if err := r.patchAnnotations(ctx, cluster, map[string]string{
+		annotationNginxUserFacingIP: cluster.Spec.UserFacingIP,
+	}); err != nil {
+		return fmt.Errorf("recording the Nginx HTTPS edge proxy address: %w", err)
+	}
+	if cluster.Spec.UserFacingIP == "" {
+		delete(ensureAnnotations(cluster), annotationNginxUserFacingIP)
+	} else {
+		ensureAnnotations(cluster)[annotationNginxUserFacingIP] = cluster.Spec.UserFacingIP
+	}
+	return nil
 }
 
 // completeControlPlane runs the post-kubeadm steps: createClusterRepo, status update,
@@ -3301,14 +3364,6 @@ func (r *RemoteClusterReconciler) createOverlaysPlusPostInstallPackageVariants(c
 			},
 			setters: func() map[string]string {
 				m := map[string]string{
-					// Network locations derived from the cluster host.
-					"JUPYTERHUB_PUBLIC_URL":                 "http://" + cluster.Spec.Host + ":30080",
-					"NEXT_PUBLIC_KC_URL":                    "http://" + cluster.Spec.Host + ":30090",
-					"NEXT_PUBLIC_QUOTA_API":                 "http://" + cluster.Spec.Host + ":30082",
-					"NEXT_PUBLIC_ADMIN_EXTERNAL_MONITORING": "http://" + cluster.Spec.Host + ":30802/",
-
-					"EG_KERNELSPECS_NFS_SERVER": cluster.Spec.Host,
-
 					// In-cluster service defaults — override via PlatformVariables
 					// when monitoring or an external Postgres is used.
 					"GRAFANA_URL":      "http://prometheus-grafana.monitoring.svc.cluster.local:80",
@@ -3358,6 +3413,9 @@ func (r *RemoteClusterReconciler) createOverlaysPlusPostInstallPackageVariants(c
 					"RECLAMATION_REQUIRE_CPU_IDLE": "",
 					"RECLAMATION_REQUIRE_GPU_IDLE": "",
 				}
+				for key, value := range mlPlatformNetworkSetters(cluster) {
+					m[key] = value
+				}
 				// PlatformVariables override any default above, including credentials
 				// and any network location that differs from the computed values.
 				for _, pv := range cluster.Spec.NodeInfo.SoftwareConfig.PlatformVariables {
@@ -3375,6 +3433,29 @@ func (r *RemoteClusterReconciler) createOverlaysPlusPostInstallPackageVariants(c
 	}
 
 	return r.upsertPackageVariants(ctx, cluster, variantsOverlays)
+}
+
+func mlPlatformNetworkSetters(cluster *infrav1.RemoteCluster) map[string]string {
+	host := cluster.Spec.Host
+	setters := map[string]string{
+		"JUPYTERHUB_PUBLIC_URL":                 "http://" + host + ":30080",
+		"NEXT_PUBLIC_KC_URL":                    "http://" + host + ":30090",
+		"NEXT_PUBLIC_QUOTA_API":                 "http://" + host + ":30082",
+		"NEXT_PUBLIC_ADMIN_EXTERNAL_MONITORING": "http://" + host + ":30802/",
+		"EG_KERNELSPECS_NFS_SERVER":             host,
+	}
+	if cluster.Spec.UserFacingIP == "" {
+		return setters
+	}
+
+	siteIP := cluster.Spec.UserFacingIP
+	setters["SITE_IP"] = siteIP
+	setters["NODE_IP"] = host
+	setters["JUPYTERHUB_PUBLIC_URL"] = "https://" + siteIP
+	setters["NEXT_PUBLIC_KC_URL"] = "https://" + siteIP
+	setters["NEXT_PUBLIC_QUOTA_API"] = "https://" + siteIP + "/api"
+	setters["NEXT_PUBLIC_ADMIN_EXTERNAL_MONITORING"] = "https://" + siteIP + ":8443/"
+	return setters
 }
 
 // upsertPackageVariants creates or updates each PackageVariant in
