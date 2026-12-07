@@ -359,13 +359,68 @@ Key fields to get right:
   as `NODE_IP`); browser-facing platform URLs use the HTTPS proxy origins.
   `platformVariables` can override the computed setter values. This does not change `spec.host`,
   SSH, kubelet/API-server addresses, or the NFS server address. Nginx proxies to the resolved
-  control-plane node IP, which can differ from `userFacingIP`. The installer creates a
-  self-signed certificate with the configured IP in its subject alternative names; browsers
-  will warn until that certificate is trusted or replaced by an organization-issued certificate
-  at `/etc/nginx/tls/platform.crt` and `/etc/nginx/tls/platform.key`. The replacement certificate
-  must include the configured IP as an IP SAN. Changing or clearing `userFacingIP` on a Ready
+  control-plane node IP, which can differ from `userFacingIP`. HTTPS is fully automated (see
+  **Platform TLS** below). An organization-issued certificate can be put at
+  `/etc/nginx/tls/platform.crt` and `/etc/nginx/tls/platform.key` instead; it must include the
+  configured IP as an IP SAN and is never replaced. Changing or clearing `userFacingIP` on a Ready
   cluster updates or removes the provisioner-managed proxy config. This host modification is not
   supported with `spec.safety.mode: PreserveExisting`.
+
+  **Platform TLS** (control-plane host, `/etc/nginx/tls`; everything is derived from
+  `userFacingIP`, nothing is set by hand):
+  - **Publicly trusted certificate (public `userFacingIP`)** — the provisioner gets a
+    [Let's Encrypt IP-address certificate](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability)
+    (`shortlived` profile, about 6.7 days) with [lego](https://github.com/go-acme/lego) `v4.35.2`,
+    downloaded once onto the host and checked against its published SHA-256. Browsers trust it with
+    no import. Let's Encrypt checks `http://<userFacingIP>/.well-known/acme-challenge/` (port 80
+    must be reachable from the internet); the provisioner accepts the Let's Encrypt terms on your
+    behalf and registers no e-mail. A new certificate is requested when less than 3 days are left.
+    A failed attempt is retried after 6 hours, after three failures once a day; meanwhile the
+    platform-CA certificate below is served, so the site never goes without HTTPS.
+    Private, CGNAT and documentation ranges are never tried. Annotate the control-plane
+    `RemoteCluster` with `infra.dcn.ssu.ac.kr/public-tls: disabled` to use the platform CA only, or
+    `staging` to test against Let's Encrypt staging (not trusted by browsers).
+  - **Platform CA** — `platform-ca.crt` / `platform-ca.key` (0600), valid 10 years, created by the
+    provisioner when none exists, limited by X.509 name constraints to `userFacingIP` (a leaked key
+    could sign for nothing else). Always created: it signs the fallback certificate, and it is what
+    pods and nodes trust (below). It is replaced only when `userFacingIP` changes or, about nine
+    years in, when it would not outlive a new server certificate. For a **private** `userFacingIP`
+    no public CA can issue a certificate, so browsers need this CA once: it is published at
+    `http://<userFacingIP>/platform-ca.crt` for download (or push it with your device management).
+  - **Fallback server certificate** — `platform.crt` / `platform.key`, signed by the platform CA,
+    valid one year, renewed 30 days before expiry: new key, verified against the CA, previous pair
+    kept as `.prev`, `nginx -t`, then reload (the previous pair is restored if Nginx rejects the
+    new one). Clusters created before this existed (self-signed certificate) are moved over on the
+    next reconcile.
+  - **Unattended renewal** — `/usr/local/libexec/cnlab-platform-tls/renew.sh`, run by the systemd
+    timer `cnlab-platform-tls.timer` every 6 hours on the control-plane host, so certificates are
+    renewed even while the controller is down. The controller rewrites the script and timer when
+    the settings change and also runs a pass daily. `sudo systemctl start cnlab-platform-tls` runs
+    one now; `journalctl -u cnlab-platform-tls` shows what it did.
+  - **Operator certificates** — a pair you supplied is never replaced, and never by Let's Encrypt.
+    If you also supply an issuing CA (`platform-issuing-ca.crt` / `.key`, signed by your own root in
+    `platform-ca.crt`), your certificate is renewed with it (same names, chain served by Nginx);
+    without one the pass only warns 30 days before expiry.
+  - **`platform-ca` ConfigMap** — written in `ml-backend-system` and `kube-system` of the workload
+    cluster (namespace created if missing): `ca.crt` is `platform-ca.crt` (or the host's normal
+    trusted bundle when there is no platform CA), `ca-bundle.crt` is the normal bundle plus the
+    platform CA, so in-cluster clients trust both the Let's Encrypt and the fallback certificate.
+    Pods that mount it see a new CA within about a minute. A `platform-ca` ConfigMap you created
+    yourself (without the `app.kubernetes.io/managed-by: remote-cluster-provisioner` label) is left alone.
+  - **Node trust** — the DaemonSet `kube-system/platform-ca-node-trust` (every node, control-plane
+    included, also nodes joined later by NodeProvision) keeps
+    `/etc/containers/certs.d/<userFacingIP>:8444/cnlab-platform-ca.crt` equal to the platform CA,
+    so CRI-O can pull images from the registry behind the HTTPS proxy (no restart needed). Other
+    files there are left alone. It runs `busybox:1.36` as root with no capabilities and only the
+    host's `/etc/containers/certs.d` mounted.
+  - **Setters** — besides `SITE_IP`, the package receives `SITE_REGISTRY` (`<userFacingIP>:8444`).
+    Packages must use it (image references, a `certs.d/<SITE_REGISTRY>` mount) instead of a
+    hard-coded site address.
+  - The annotation `infra.dcn.ssu.ac.kr/platform-tls` records the last successful pass (a failed
+    pass is retried every 5 minutes), and `infra.dcn.ssu.ac.kr/nginx-config-version` the installed
+    Nginx config, which is re-installed when the provisioner ships a newer one. Removing
+    `userFacingIP` removes the provisioner's certificates, CA, timer and Let's Encrypt state
+    (never an operator's files).
 - **`disableVPN`** (default `false`) — run the **whole cluster** without WireGuard, when
   `spec.host` is a public (or otherwise directly routable) IP that is fully reachable by the
   controller and by the other nodes. Set it on the **control-plane**; it decides for the cluster:

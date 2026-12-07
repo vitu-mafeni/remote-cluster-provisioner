@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net"
 	"strings"
-	"time"
 
 	infrav1 "dcn.ssu.ac.kr/infra/api/v1"
 	"dcn.ssu.ac.kr/infra/pkg/safety"
@@ -21,6 +20,11 @@ const (
 	nginxConfigMarker  = "/var/lib/cnlab-provisioner/nginx-edge-proxy-config"
 )
 
+// NginxConfigVersion changes whenever nginxEdgeProxyConfigTemplate changes in a
+// way existing sites need; the controller re-installs the config when the
+// version it recorded differs.
+const NginxConfigVersion = "2"
+
 const nginxEdgeProxyConfigTemplate = `# Managed by remote-cluster-provisioner.
 map $http_upgrade $ml_connection_upgrade {
     default upgrade;
@@ -30,7 +34,17 @@ map $http_upgrade $ml_connection_upgrade {
 server {
     listen 80;
     server_name __SITE_IP__;
-    return 308 https://__SITE_IP__$request_uri;
+    # Let's Encrypt validates the site IP here (http-01) before it issues the HTTPS certificate.
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/lib/cnlab-provisioner/acme-webroot;
+        default_type text/plain;
+    }
+    # The platform CA, for clients that cannot use a public certificate (private site IPs).
+    location = /platform-ca.crt {
+        root /var/lib/cnlab-provisioner/public;
+        default_type application/x-x509-ca-cert;
+    }
+    location / { return 308 https://__SITE_IP__$request_uri; }
 }
 
 server {
@@ -54,6 +68,10 @@ server {
     client_max_body_size 50m;
     large_client_header_buffers 4 16k;
 
+    location = /platform-ca.crt {
+        root /var/lib/cnlab-provisioner/public;
+        default_type application/x-x509-ca-cert;
+    }
     location = /api { return 308 /api/; }
     location ^~ /api/ {
         proxy_pass http://__NODE_IP__:30082/;
@@ -291,102 +309,6 @@ fi
 // WorkspaceSSHNodePortFirewallStep permits native workspace SSH NodePorts when UFW is active.
 func WorkspaceSSHNodePortFirewallStep() string {
 	return ufwAllowRulesStep("allow 30000:32767/tcp")
-}
-
-// nginxCertScript ensures /etc/nginx/tls/platform.{crt,key} carry siteIP as an IP SAN.
-// It generates a self-signed pair only when neither file exists (or when the pair is
-// the provisioner's own and lacks the SAN); a pair supplied by the operator is never
-// overwritten. The provisioner's own pair is also regenerated when it expires
-// within nginxCertRenewBefore; generate_cert sets RENEWED=1.
-func nginxCertScript(siteIP string) string {
-	q := sshhelper.ShellQuote(siteIP)
-	return fmt.Sprintf(`CERT=/etc/nginx/tls/platform.crt
-KEY=/etc/nginx/tls/platform.key
-CERT_MARKER=/etc/nginx/tls/.remote-cluster-provisioner-selfsigned
-generate_cert() {
-  TMP_CERT_DIR=$(mktemp -d)
-  sudo openssl req -x509 -nodes -days 365 -newkey rsa:3072 \
-    -keyout "$TMP_CERT_DIR/platform.key" \
-    -out "$TMP_CERT_DIR/platform.crt" \
-    -subj "/CN=%[1]s" \
-    -addext "subjectAltName=IP:%[1]s"
-  sudo install -m 600 "$TMP_CERT_DIR/platform.key" "$KEY"
-  sudo install -m 644 "$TMP_CERT_DIR/platform.crt" "$CERT"
-  FINGERPRINT=$(sudo openssl x509 -in "$CERT" -noout -fingerprint -sha256)
-  FINGERPRINT=${FINGERPRINT#*=}
-  printf '%%s\n' "$FINGERPRINT" | sudo tee "$CERT_MARKER" >/dev/null
-  rm -f "$TMP_CERT_DIR/platform.key" "$TMP_CERT_DIR/platform.crt"
-  rmdir "$TMP_CERT_DIR"
-  RENEWED=1
-}
-if [ ! -e "$CERT" ] && [ ! -e "$KEY" ]; then
-  generate_cert
-elif [ -e "$CERT_MARKER" ]; then
-  if [ ! -s "$CERT" ] || [ ! -s "$KEY" ]; then
-    echo "ERROR: both /etc/nginx/tls/platform.crt and platform.key must exist" >&2
-    exit 1
-  fi
-  CURRENT_FINGERPRINT=$(sudo openssl x509 -in "$CERT" -noout -fingerprint -sha256)
-  CURRENT_FINGERPRINT=${CURRENT_FINGERPRINT#*=}
-  GENERATED_FINGERPRINT=$(sudo cat "$CERT_MARKER")
-  if [ "$CURRENT_FINGERPRINT" != "$GENERATED_FINGERPRINT" ]; then
-    if sudo openssl x509 -in "$CERT" -noout -checkip %[2]s >/dev/null 2>&1; then
-      sudo rm -f "$CERT_MARKER"
-    else
-      echo "ERROR: the Nginx certificate was replaced and does not contain the configured IP SAN; refusing to overwrite it" >&2
-      exit 1
-    fi
-  elif ! sudo openssl x509 -in "$CERT" -noout -checkip %[2]s >/dev/null 2>&1; then
-    generate_cert
-  elif ! sudo openssl x509 -in "$CERT" -noout -checkend %[3]d >/dev/null 2>&1; then
-    generate_cert
-  fi
-elif [ ! -s "$CERT" ] || [ ! -s "$KEY" ]; then
-  echo "ERROR: both /etc/nginx/tls/platform.crt and platform.key must exist" >&2
-  exit 1
-elif ! sudo openssl x509 -in "$CERT" -noout -checkip %[2]s >/dev/null 2>&1; then
-  echo "ERROR: the existing Nginx certificate does not contain the configured IP SAN" >&2
-  exit 1
-fi
-`, siteIP, q, int(nginxCertRenewBefore.Seconds()))
-}
-
-// nginxCertRenewBefore is how long before expiry the provisioner's own self-signed
-// certificate (valid 365 days) is regenerated.
-const nginxCertRenewBefore = 30 * 24 * time.Hour
-
-// nginxCertRenewStep regenerates the provisioner's own self-signed certificate when
-// it is about to expire and reloads Nginx. It does nothing when the edge proxy is
-// not installed or the certificate was supplied by the operator.
-func nginxCertRenewStep(siteIP string) (string, error) {
-	siteIP, err := ipv4Address("spec.userFacingIP", siteIP)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf(`set -eu
-RENEWED=0
-if [ ! -e /etc/nginx/tls/.remote-cluster-provisioner-selfsigned ] || ! sudo test -f %s; then
-  exit 0
-fi
-%s
-if [ "$RENEWED" = 1 ]; then
-  sudo nginx -t
-  sudo systemctl reload nginx
-  echo "renewed the Nginx edge proxy certificate"
-fi`, sshhelper.ShellQuote(nginxManagedConfigPath), nginxCertScript(siteIP)), nil
-}
-
-// RenewEdgeProxyCert renews the provisioner's own self-signed edge proxy
-// certificate when it expires within 30 days.
-func RenewEdgeProxyCert(client *sshhelper.Client, siteIP string) error {
-	step, err := nginxCertRenewStep(siteIP)
-	if err != nil {
-		return err
-	}
-	if output, err := runStep(client, step); err != nil {
-		return sshhelper.StepError("renewing the Nginx edge proxy certificate", err, output)
-	}
-	return nil
 }
 
 func nginxEdgeProxyInstallStep(siteIP, nodeIP string) (string, error) {
@@ -642,8 +564,8 @@ if [ -e "$CONFIG" ] && ! sudo grep -Fxq '# Managed by remote-cluster-provisioner
   exit 1
 fi
 sudo rm -f "$CONFIG"
-if [ -e "$CERT_MARKER" ]; then
-  if [ -s /etc/nginx/tls/platform.crt ] && [ -s /etc/nginx/tls/platform.key ]; then
+if sudo test -e "$CERT_MARKER"; then
+  if sudo test -s /etc/nginx/tls/platform.crt && sudo test -s /etc/nginx/tls/platform.key; then
     CURRENT_FINGERPRINT=$(sudo openssl x509 -in /etc/nginx/tls/platform.crt -noout -fingerprint -sha256 2>/dev/null || true)
     CURRENT_FINGERPRINT=${CURRENT_FINGERPRINT#*=}
     GENERATED_FINGERPRINT=$(sudo cat "$CERT_MARKER")
@@ -651,7 +573,23 @@ if [ -e "$CERT_MARKER" ]; then
       sudo rm -f /etc/nginx/tls/platform.crt /etc/nginx/tls/platform.key
     fi
   fi
-  sudo rm -f "$CERT_MARKER"
+  sudo rm -f "$CERT_MARKER" "$CERT_MARKER.prev" /etc/nginx/tls/platform.crt.prev /etc/nginx/tls/platform.key.prev
+fi
+# Unattended renewal and its state (Let's Encrypt account and certificates, public CA copy).
+sudo systemctl disable --now cnlab-platform-tls.timer >/dev/null 2>&1 || true
+sudo rm -f /etc/systemd/system/cnlab-platform-tls.timer /etc/systemd/system/cnlab-platform-tls.service
+sudo systemctl daemon-reload || true
+sudo rm -rf /usr/local/libexec/cnlab-platform-tls /var/lib/cnlab-provisioner/acme \
+  /var/lib/cnlab-provisioner/acme-webroot /var/lib/cnlab-provisioner/public
+# The provisioner's own platform CA (never an operator's: the marker must match).
+CA_MARKER=/etc/nginx/tls/.remote-cluster-provisioner-ca
+if sudo test -e "$CA_MARKER"; then
+  CA_FINGERPRINT=$(sudo openssl x509 -in /etc/nginx/tls/platform-ca.crt -noout -fingerprint -sha256 2>/dev/null || true)
+  CA_FINGERPRINT=${CA_FINGERPRINT#*=}
+  if [ -n "$CA_FINGERPRINT" ] && [ "$CA_FINGERPRINT" = "$(sudo awk 'NR==1{print $1}' "$CA_MARKER")" ]; then
+    sudo rm -f /etc/nginx/tls/platform-ca.crt /etc/nginx/tls/platform-ca.key /etc/nginx/tls/platform-ca.crt.prev
+  fi
+  sudo rm -f "$CA_MARKER"
 fi
 sudo nginx -t
 sudo systemctl reload nginx

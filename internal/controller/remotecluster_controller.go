@@ -22,6 +22,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -112,6 +113,15 @@ const (
 	// annotationNginxUserFacingIP records the address last installed in the
 	// control-plane Nginx config, so edits can reconcile the proxy as well.
 	annotationNginxUserFacingIP = "infra.dcn.ssu.ac.kr/nginx-user-facing-ip"
+	// annotationPlatformTLS records the last successful platform TLS pass
+	// (platform CA + server certificate on the Nginx host, platform-ca ConfigMaps
+	// in the workload cluster) as platformTLSStamp, so a new address, or a
+	// cluster provisioned before the pass existed, gets it on the next reconcile
+	// instead of waiting for the daily renewal check.
+	annotationPlatformTLS = "infra.dcn.ssu.ac.kr/platform-tls"
+	// annotationNginxConfigVersion records kubeadm.NginxConfigVersion of the
+	// installed edge proxy config, so a changed config reaches existing sites.
+	annotationNginxConfigVersion = "infra.dcn.ssu.ac.kr/nginx-config-version"
 	// annotationWorkerJoined marks that this worker has already successfully joined its cluster.
 	annotationWorkerJoined = "infra.dcn.ssu.ac.kr/worker-joined"
 	// annotationLastCompletedPhaseCP / Worker persist the last successfully completed
@@ -367,6 +377,24 @@ func (r *RemoteClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 					return r.softFail(ctx, cluster, "NginxProxySyncFailed", err)
 				}
 				r.clearConditions(ctx, cluster, "NginxProxyUnsupportedInPreserveExisting", "NginxProxySyncFailed")
+			} else if cluster.Spec.UserFacingIP != "" && cluster.Annotations[annotationNginxConfigVersion] != kubeadm.NginxConfigVersion {
+				// Same address, newer config (e.g. the Let's Encrypt challenge path): the
+				// install is idempotent, and in PreserveExisting it only rewrites its own file.
+				if err := r.syncNginxEdgeProxy(ctx, cluster); err != nil {
+					return r.softFail(ctx, cluster, "NginxProxySyncFailed", err)
+				}
+				r.clearConditions(ctx, cluster, "NginxProxySyncFailed")
+			}
+
+			// Platform TLS catch-up: right after the proxy is (re)installed, and once
+			// for clusters provisioned before the platform CA / ConfigMap existed.
+			// Failures are non-fatal; they shorten the Ready requeue below instead.
+			platformTLSPending := false
+			if platformTLSDue(cluster) {
+				if err := r.syncPlatformTLS(ctx, cluster); err != nil {
+					log.Error(err, "platform TLS sync (non-fatal) — will retry", "retryIn", platformTLSRetryInterval.String())
+					platformTLSPending = true
+				}
 			}
 
 			// Refresh the kubeadm bootstrap token when due — best-effort, never
@@ -378,10 +406,14 @@ func (r *RemoteClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				if _, err := r.refreshJoinToken(ctx, cluster); err != nil {
 					log.Error(err, "refreshing join token (non-fatal)")
 				}
-				// Same daily cadence: renew the provisioner's own self-signed Nginx
-				// certificate before it expires (a no-op for any other certificate).
-				if err := r.renewNginxEdgeProxyCert(ctx, cluster); err != nil {
-					log.Error(err, "renewing the Nginx edge proxy certificate (non-fatal)")
+				// Same daily cadence: renew the Nginx server certificate before it
+				// expires (the provisioner's own, or an operator's one when they gave
+				// an issuing CA) and keep the platform-ca ConfigMaps in sync.
+				if !platformTLSPending && cluster.Annotations[annotationPlatformTLS] == platformTLSStamp(cluster) {
+					if err := r.syncPlatformTLS(ctx, cluster); err != nil {
+						log.Error(err, "platform TLS renewal (non-fatal) — will retry", "retryIn", platformTLSRetryInterval.String())
+						platformTLSPending = true
+					}
 				}
 			} else if ts, ok := cluster.Annotations[annotationJoinTokenRefreshedAt]; ok {
 				if t, err := time.Parse(time.RFC3339, ts); err == nil {
@@ -417,6 +449,9 @@ func (r *RemoteClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				cluster.Annotations[annotationPackageVariantsUserFacingIP] == cluster.Spec.UserFacingIP {
 				// Schedule next wakeup for token renewal.
 				requeueAfter := tokenRequeueAfter(cluster)
+				if platformTLSPending && requeueAfter > platformTLSRetryInterval {
+					requeueAfter = platformTLSRetryInterval
+				}
 				log.Info("Cluster fully ready",
 					"nextTokenRefreshIn", requeueAfter.Round(time.Minute).String())
 				return ctrl.Result{RequeueAfter: requeueAfter}, nil
@@ -655,11 +690,13 @@ func (r *RemoteClusterReconciler) reconcileControlPlane(
 		// record it so the first Ready reconcile does not run the whole install again.
 		if res.nginxUserFacingIP != "" {
 			initAnnotations[annotationNginxUserFacingIP] = res.nginxUserFacingIP
+			initAnnotations[annotationNginxConfigVersion] = kubeadm.NginxConfigVersion
 		}
 		if patchErr := r.patchAnnotations(ctx, cluster, initAnnotations); patchErr != nil {
 			log.Error(patchErr, "Failed to persist cp-init-complete annotation")
 		} else if res.nginxUserFacingIP != "" {
 			ensureAnnotations(cluster)[annotationNginxUserFacingIP] = res.nginxUserFacingIP
+			ensureAnnotations(cluster)[annotationNginxConfigVersion] = kubeadm.NginxConfigVersion
 		}
 
 		return r.completeControlPlane(ctx, cluster, res.joinCommand)
@@ -1888,23 +1925,52 @@ func (r *RemoteClusterReconciler) syncNginxEdgeProxy(ctx context.Context, cluste
 		}
 	}
 
+	version := kubeadm.NginxConfigVersion
+	if cluster.Spec.UserFacingIP == "" {
+		version = ""
+	}
 	if err := r.patchAnnotations(ctx, cluster, map[string]string{
-		annotationNginxUserFacingIP: cluster.Spec.UserFacingIP,
+		annotationNginxUserFacingIP:  cluster.Spec.UserFacingIP,
+		annotationNginxConfigVersion: version,
 	}); err != nil {
 		return fmt.Errorf("recording the Nginx HTTPS edge proxy address: %w", err)
 	}
 	if cluster.Spec.UserFacingIP == "" {
 		delete(ensureAnnotations(cluster), annotationNginxUserFacingIP)
+		delete(ensureAnnotations(cluster), annotationNginxConfigVersion)
 	} else {
 		ensureAnnotations(cluster)[annotationNginxUserFacingIP] = cluster.Spec.UserFacingIP
+		ensureAnnotations(cluster)[annotationNginxConfigVersion] = version
 	}
 	return nil
 }
 
-// renewNginxEdgeProxyCert renews the provisioner's self-signed edge proxy
-// certificate when it is close to expiry. It only runs once the proxy is
-// installed for the current spec.userFacingIP.
-func (r *RemoteClusterReconciler) renewNginxEdgeProxyCert(ctx context.Context, cluster *infrav1.RemoteCluster) error {
+// platformTLSVersion is bumped when the platform TLS pass changes in a way every
+// existing cluster should pick up on its next reconcile (not only after a day).
+const platformTLSVersion = "v2"
+
+// platformTLSRetryInterval is how soon a failed platform TLS pass is retried.
+const platformTLSRetryInterval = 5 * time.Minute
+
+// platformTLSStamp is the annotationPlatformTLS value of a completed pass.
+func platformTLSStamp(cluster *infrav1.RemoteCluster) string {
+	return platformTLSVersion + "/" + cluster.Spec.UserFacingIP
+}
+
+// platformTLSDue reports whether the edge proxy is installed for the current
+// address but the platform TLS pass has not completed for it yet.
+func platformTLSDue(cluster *infrav1.RemoteCluster) bool {
+	return cluster.Spec.UserFacingIP != "" &&
+		cluster.Annotations[annotationNginxUserFacingIP] == cluster.Spec.UserFacingIP &&
+		cluster.Annotations[annotationPlatformTLS] != platformTLSStamp(cluster)
+}
+
+// syncPlatformTLS runs the platform TLS pass on the control-plane host: creates
+// the platform CA when missing, renews (or migrates) the Nginx server
+// certificate and reloads Nginx, then writes the platform-ca ConfigMaps in the
+// workload cluster. It only runs once the proxy is installed for the current
+// spec.userFacingIP, and stamps annotationPlatformTLS when everything succeeded.
+func (r *RemoteClusterReconciler) syncPlatformTLS(ctx context.Context, cluster *infrav1.RemoteCluster) error {
 	if cluster.Spec.UserFacingIP == "" || cluster.Annotations[annotationNginxUserFacingIP] != cluster.Spec.UserFacingIP {
 		return nil
 	}
@@ -1912,10 +1978,25 @@ func (r *RemoteClusterReconciler) renewNginxEdgeProxyCert(ctx context.Context, c
 	defer cancel()
 	sshClient, err := r.getSSHClient(sshCtx, cluster)
 	if err != nil {
-		return fmt.Errorf("connecting to renew the Nginx edge proxy certificate: %w", err)
+		return fmt.Errorf("connecting for the platform TLS pass: %w", err)
 	}
 	defer func() { _ = sshClient.Conn.Close() }()
-	return kubeadm.RenewEdgeProxyCert(sshClient, cluster.Spec.UserFacingIP)
+
+	// The ConfigMap is written even when renewal failed: pods that mount it must
+	// still be able to start, and the CA is unchanged by a failed renewal.
+	certErr := kubeadm.RenewEdgeProxyCert(sshClient, cluster)
+	cmErr := kubeadm.SyncPlatformCAConfigMap(sshClient, cluster.Spec.UserFacingIP)
+	if err := errors.Join(certErr, cmErr); err != nil {
+		return err
+	}
+	if cluster.Annotations[annotationPlatformTLS] == platformTLSStamp(cluster) {
+		return nil
+	}
+	if err := r.patchAnnotation(ctx, cluster, annotationPlatformTLS, platformTLSStamp(cluster)); err != nil {
+		return fmt.Errorf("recording the platform TLS pass: %w", err)
+	}
+	ensureAnnotations(cluster)[annotationPlatformTLS] = platformTLSStamp(cluster)
+	return nil
 }
 
 // completeControlPlane runs the post-kubeadm steps: createClusterRepo, status update,
@@ -3431,11 +3512,11 @@ func (r *RemoteClusterReconciler) createOverlaysPlusPostInstallPackageVariants(c
 				m := map[string]string{
 					// In-cluster service defaults — override via PlatformVariables
 					// when monitoring or an external Postgres is used.
-					"GRAFANA_URL":      "http://prometheus-grafana.monitoring.svc.cluster.local:80",
-					"ALERTMANAGER_URL": "http://alertmanager-operated.monitoring.svc.cluster.local:9093",
-					"PROMETHEUS_URL":   "http://prometheus-operated.monitoring.svc.cluster.local:9090",
-					"HARBOR_BASE_URL":  "http://harbor.harbor.svc.cluster.local:80",
-					"FLUIDCR_API_URL":  "http://fluidcr-api.fluidcr-system.svc.cluster.local:8080",
+					"GRAFANA_URL": "http://prometheus-grafana.monitoring.svc.cluster.local:80",
+					// "ALERTMANAGER_URL": "http://alertmanager-operated.monitoring.svc.cluster.local:9093",
+					// "PROMETHEUS_URL":   "http://prometheus-operated.monitoring.svc.cluster.local:9090",
+					"HARBOR_BASE_URL": "http://harbor.harbor.svc.cluster.local:80",
+					"FLUIDCR_API_URL": "http://fluidcr-api.fluidcr-system.svc.cluster.local:8080",
 
 					// External Postgres — empty means use the bundled StatefulSet.
 					"DB_HOST": "",
@@ -3533,9 +3614,13 @@ func mlPlatformNetworkSetters(cluster *infrav1.RemoteCluster) map[string]string 
 	siteIP := cluster.Spec.UserFacingIP
 	setters["SITE_IP"] = siteIP
 	setters["NODE_IP"] = nodeIP
+	// The site registry (Harbor) behind the HTTPS proxy, as image references and
+	// /etc/containers/certs.d/<SITE_REGISTRY> use it. Packages must take it from
+	// here instead of hard-coding one site's address.
+	setters["SITE_REGISTRY"] = kubeadm.SiteRegistry(siteIP)
 	setters["JUPYTERHUB_PUBLIC_URL"] = "https://" + siteIP
 	setters["NEXT_PUBLIC_KC_URL"] = "https://" + siteIP
-	setters["NEXT_PUBLIC_QUOTA_API"] = "https://" + siteIP + "/api"
+	setters["NEXT_PUBLIC_QUOTA_API"] = "/api"
 	setters["NEXT_PUBLIC_ADMIN_EXTERNAL_MONITORING"] = "https://" + siteIP + ":8443/"
 	// Grafana is embedded by the browser (iframes) from the HTTPS portal, so its
 	// browser-facing address must be HTTPS too, or it is blocked as mixed content.

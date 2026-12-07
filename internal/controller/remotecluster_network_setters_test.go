@@ -8,7 +8,25 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	"dcn.ssu.ac.kr/infra/pkg/kubeadm"
 )
+
+// httpsSetters is what every site gets: each browser-facing address is built from
+// its own userFacingIP (nothing is fixed to one site's address).
+func httpsSetters(site, node string) map[string]string {
+	return map[string]string{
+		"SITE_IP":                               site,
+		"NODE_IP":                               node,
+		"SITE_REGISTRY":                         site + ":8444",
+		"JUPYTERHUB_PUBLIC_URL":                 "https://" + site,
+		"NEXT_PUBLIC_KC_URL":                    "https://" + site,
+		"NEXT_PUBLIC_QUOTA_API":                 "/api", // same origin as the portal: no address at all
+		"NEXT_PUBLIC_ADMIN_EXTERNAL_MONITORING": "https://" + site + ":8443/",
+		"GRAFANA_PUBLIC_URL":                    "https://" + site + ":8445",
+		"EG_KERNELSPECS_NFS_SERVER":             node,
+	}
+}
 
 func TestMLPlatformNetworkSetters(t *testing.T) {
 	cluster := node("cp", "c1", "control-plane")
@@ -30,18 +48,14 @@ func TestMLPlatformNetworkSetters(t *testing.T) {
 			},
 		},
 		{
-			name:         "HTTPS URLs with the configured site IP",
+			name:         "HTTPS URLs follow userFacingIP 203.0.113.10",
 			userFacingIP: "203.0.113.10",
-			want: map[string]string{
-				"SITE_IP":                               "203.0.113.10",
-				"NODE_IP":                               "10.0.0.5",
-				"JUPYTERHUB_PUBLIC_URL":                 "https://203.0.113.10",
-				"NEXT_PUBLIC_KC_URL":                    "https://203.0.113.10",
-				"NEXT_PUBLIC_QUOTA_API":                 "https://203.0.113.10/api",
-				"NEXT_PUBLIC_ADMIN_EXTERNAL_MONITORING": "https://203.0.113.10:8443/",
-				"GRAFANA_PUBLIC_URL":                    "https://203.0.113.10:8445",
-				"EG_KERNELSPECS_NFS_SERVER":             "10.0.0.5",
-			},
+			want:         httpsSetters("203.0.113.10", "10.0.0.5"),
+		},
+		{
+			name:         "HTTPS URLs follow userFacingIP 198.51.100.77",
+			userFacingIP: "198.51.100.77",
+			want:         httpsSetters("198.51.100.77", "10.0.0.5"),
 		},
 	}
 
@@ -118,14 +132,7 @@ func TestCreateOverlaysPassesUserFacingIPToPackageVariant(t *testing.T) {
 		t.Fatalf("unexpected apply-setters configMap: %#v", mutator["configMap"])
 	}
 
-	for key, want := range map[string]string{
-		"SITE_IP":                               "203.0.113.10",
-		"NODE_IP":                               "10.0.0.5",
-		"JUPYTERHUB_PUBLIC_URL":                 "https://203.0.113.10",
-		"NEXT_PUBLIC_KC_URL":                    "https://203.0.113.10",
-		"NEXT_PUBLIC_QUOTA_API":                 "https://203.0.113.10/api",
-		"NEXT_PUBLIC_ADMIN_EXTERNAL_MONITORING": "https://203.0.113.10:8443/",
-	} {
+	for key, want := range httpsSetters(cluster.Spec.UserFacingIP, "10.0.0.5") {
 		if got := configMap[key]; got != want {
 			t.Errorf("apply-setters %s = %v, want %q", key, got, want)
 		}
@@ -145,6 +152,7 @@ func TestReconcileReadyControlPlaneUpdatesUserFacingIP(t *testing.T) {
 	cluster.Annotations[annotationPkgVariantsCreated] = "true"
 	cluster.Annotations[annotationPackageVariantsUserFacingIP] = "192.0.2.10"
 	cluster.Annotations[annotationNginxUserFacingIP] = "203.0.113.10"
+	cluster.Annotations[annotationNginxConfigVersion] = kubeadm.NginxConfigVersion
 	cluster.Annotations[annotationJoinTokenRefreshedAt] = time.Now().UTC().Format(time.RFC3339)
 	r := newTestReconciler(t, cluster)
 
