@@ -3213,11 +3213,52 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 			},
 		},
 
-		// Commented-out variants (re-enable as needed):
-		// minio-variant, enterprise-gateway-variant, gpu-operator-variant,
-		// harbor-variant, kai-scheduler-variant, keycloak-variant,
-		// kubeflow-variant, kueue-variant, kyverno-variant, prometheus-stack-variant,
-		// ml-platform-admin
+		{
+			name: "kueue-variant-" + cluster.Spec.ClusterName,
+			upstream: packageRef{
+				pkg:      "ml-platform/kueue",
+				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
+				revision: cluster.Spec.GitConfig.PackageRevision,
+			},
+			downstream: packageRef{
+				pkg:  "kueue",
+				repo: cluster.Spec.ClusterName,
+			},
+			annotations: map[string]interface{}{
+				"approval.nephio.org/policy": "initial",
+			},
+		},
+		{
+			name: "trainer-variant-" + cluster.Spec.ClusterName,
+			upstream: packageRef{
+				pkg:      "ml-platform/trainer",
+				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
+				revision: cluster.Spec.GitConfig.PackageRevision,
+			},
+			downstream: packageRef{
+				pkg:  "trainer",
+				repo: cluster.Spec.ClusterName,
+			},
+			annotations: map[string]interface{}{
+				"approval.nephio.org/policy": "initial",
+			},
+		},
+
+		{
+			name: "sealed-secrets-variant-" + cluster.Spec.ClusterName,
+			upstream: packageRef{
+				pkg:      "ml-platform/sealed-secrets",
+				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
+				revision: cluster.Spec.GitConfig.PackageRevision,
+			},
+			downstream: packageRef{
+				pkg:  "sealed-secrets",
+				repo: cluster.Spec.ClusterName,
+			},
+			annotations: map[string]interface{}{
+				"approval.nephio.org/policy": "initial",
+			},
+		},
 	}
 
 	if cluster.Spec.NodeInfo.SoftwareConfig.SchedulerType == "volcano" {
@@ -3253,37 +3294,6 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 			},
 		})
 
-		variants = append(variants, packageVariantSpec{
-			name: "kueue-variant-" + cluster.Spec.ClusterName,
-			upstream: packageRef{
-				pkg:      "ml-platform/kueue",
-				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
-				revision: cluster.Spec.GitConfig.PackageRevision,
-			},
-			downstream: packageRef{
-				pkg:  "kueue",
-				repo: cluster.Spec.ClusterName,
-			},
-			annotations: map[string]interface{}{
-				"approval.nephio.org/policy": "initial",
-			},
-		})
-
-		variants = append(variants, packageVariantSpec{
-			name: "trainer-variant-" + cluster.Spec.ClusterName,
-			upstream: packageRef{
-				pkg:      "ml-platform/trainer",
-				repo:     cluster.Spec.GitConfig.UpstreamPlatformRepo,
-				revision: cluster.Spec.GitConfig.PackageRevision,
-			},
-			downstream: packageRef{
-				pkg:  "trainer",
-				repo: cluster.Spec.ClusterName,
-			},
-			annotations: map[string]interface{}{
-				"approval.nephio.org/policy": "initial",
-			},
-		})
 	} else {
 		variants = append(variants, packageVariantSpec{
 			name: "hami-variant-" + cluster.Spec.ClusterName,
