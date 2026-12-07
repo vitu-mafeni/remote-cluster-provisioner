@@ -346,11 +346,10 @@ spec:
                   runtimeExcludePaths:
                     description: |-
                       RuntimeExcludePaths lists files of the cnlab-runtime package that must NOT be installed
-                      because the host already has them. PreserveExisting never overwrites a file, so a runtime
-                      package that ships /usr/bin/runc is refused on a host where Docker's containerd.io owns it;
-                      listing /usr/bin/runc here installs the package without that file and CRI-O then uses the
-                      host's runc. The preflight blocks with runtime-runc-collision until it is listed (or the
-                      host's runc is gone).
+                      because the host already has them. /usr/bin/runc cannot be excluded: the runtime's runc is always
+                      installed privately at /opt/cnlab/bin/runc (CRI-O uses it) and a host runc is never touched. CRI-O
+                      and CRIU are the runtime's own whatever the host has: existing CRI-O, containers, CNI and CRIU
+                      configuration and runtimes are backed up first under /var/lib/cnlab-provisioner/backup.
                     items:
                       pattern: ^/[A-Za-z0-9._@:+/-]{1,200}$
                       type: string

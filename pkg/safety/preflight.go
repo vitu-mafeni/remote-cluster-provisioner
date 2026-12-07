@@ -223,16 +223,19 @@ func Evaluate(f Facts, p Params) []Finding {
 			"the kubectl on PATH is k3s's embedded kubectl (a k3s leftover): it defaults to /etc/rancher/k3s/k3s.yaml and ignores ~/.kube/config, so the provisioner's kubectl steps would fail or reach the wrong cluster; remove or rename that kubectl (and set no global KUBECONFIG), or acknowledge kubectl-shadowed once KUBECONFIG is handled")
 	}
 
-	// The runtime package ships its own /usr/bin/runc; where another package (Docker's
-	// containerd.io) or nobody owns that file, the install would be refused after earlier
-	// phases already ran, so say it now.
-	if f["RUNC_PRESENT"] == "yes" && f["RUNC_OWNER"] != "cnlab-runtime" && f["LEDGER"] != "yes" && !contains(p.RuntimeExcludePaths, "/usr/bin/runc") {
-		owner := f["RUNC_OWNER"]
-		if owner == "" {
-			owner = "no package"
+	// The runtime's runc is always installed privately, at /opt/cnlab/bin/runc, so it can never clash with
+	// Docker's containerd.io (now or when Docker is installed or upgraded later). CRI-O is pointed there.
+	{
+		host := "the host has no /usr/bin/runc"
+		if f["RUNC_PRESENT"] == "yes" {
+			owner := f["RUNC_OWNER"]
+			if owner == "" {
+				owner = "no package"
+			}
+			host = fmt.Sprintf("the host's /usr/bin/runc (owned by %s) is left untouched", owner)
 		}
-		add("runtime-runc-collision", SeverityBlock,
-			"/usr/bin/runc already exists (owned by %s) and the cnlab-runtime package ships its own, which PreserveExisting never overwrites; set spec.safety.runtimeExcludePaths: [\"/usr/bin/runc\"] to install the runtime without that file (CRI-O then uses the host's runc)", owner)
+		add("runtime-runc-relocated", SeverityInfo,
+			"the runtime's own runc is installed at /opt/cnlab/bin/runc and CRI-O uses it; %s. CRI-O and CRIU are the runtime's own: existing CRI-O/containers/CNI/CRIU configuration and runtimes are backed up first under /var/lib/cnlab-provisioner/backup", host)
 	}
 
 	// Files the standard steps write unconditionally (the apt repository

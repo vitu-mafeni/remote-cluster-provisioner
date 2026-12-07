@@ -298,17 +298,84 @@ fi`
 // overwritten, for example Docker's runc), then installs through the apt plan
 // guard, which also refuses removals and upgrades of installed packages. No
 // --force-overwrite.
-const installBlockPreserve = `echo "[cnlab-runtime] installing $DEB (PreserveExisting: no file is overwritten, no package removed or upgraded)"
+const installBlockPreserve = `echo "[cnlab-runtime] installing $DEB (PreserveExisting: no package removed or upgraded; CRI-O and CRIU are the runtime's own whatever the host has, runc is installed privately, and everything replaced is backed up first)"
+CNLAB_STATE="${CNLAB_DIR:-/var/lib/cnlab-provisioner}"
+sudo mkdir -p "$CNLAB_STATE/backup"
+# Back up the CRI-O, containers, CNI and CRIU configuration and the runtimes that are already on the host, once,
+# before anything is written. A re-run (the files are then ours) does not back up again.
+if [ ! -e "$CNLAB_STATE/backup/.taken" ]; then
+  BK_LIST=""
+  # CNLAB_BACKUP_PATHS overrides the list (tests only).
+  for B in ${CNLAB_BACKUP_PATHS-/etc/crio /etc/containers /etc/cni/net.d /etc/criu /etc/crictl.yaml /usr/bin/crio /usr/local/bin/crio /usr/bin/crun /usr/local/bin/crun /usr/bin/conmon /usr/local/bin/conmon /usr/bin/runc /usr/sbin/runc /usr/local/sbin/runc /usr/sbin/criu /usr/bin/criu /usr/local/sbin/criu /usr/local/bin/criu /usr/lib/systemd/system/crio.service /etc/systemd/system/crio.service /usr/local/libexec/crio /usr/libexec/crio}; do
+    if [ -e "$B" ] || [ -L "$B" ]; then BK_LIST="$BK_LIST $B"; fi
+  done
+  if [ -n "$BK_LIST" ]; then
+    BK="$CNLAB_STATE/backup/$(date +%Y%m%d-%H%M%S)"
+    sudo mkdir -p "$BK"
+    if ! sudo tar -czpf "$BK/existing-runtime.tgz" $BK_LIST; then
+      echo "[cnlab-runtime] could not back up the existing runtime files; refusing to continue" >&2
+      rm -rf "$WORK"
+      exit 1
+    fi
+    { dpkg -S $BK_LIST 2>/dev/null || true; } | sudo tee "$BK/owners.txt" >/dev/null
+    echo "[cnlab-runtime] existing runtime files backed up to $BK/existing-runtime.tgz (restore: sudo tar -xzpf $BK/existing-runtime.tgz -C /):$BK_LIST"
+  fi
+  sudo touch "$CNLAB_STATE/backup/.taken"
+fi
+# runc is never left out of the runtime and never installed at /usr/bin/runc: Docker's containerd.io (or any later
+# package) owns that path, so the runtime's runc always goes to /opt/cnlab/bin/runc and CRI-O is pointed there. A
+# runc exclusion in the spec is therefore ignored.
+case "${CNLAB_EXCLUDES:-}" in
+  *" /usr/bin/runc "*)
+    CNLAB_EXCLUDES="${CNLAB_EXCLUDES/ \/usr\/bin\/runc / }"
+    echo "[cnlab-runtime] /usr/bin/runc is not excluded from the runtime: the runtime always installs its own runc (privately)"
+    ;;
+esac
 CLASH=0
 AUTOEX=""
+MOVEASIDE=""
+DIVERT=""
+RELOCATE_RUNC=0
 while IFS= read -r P; do
   [ -n "$P" ] || continue
   case "$P" in */) continue ;; esac
+  if [ "$P" = "/usr/bin/runc" ]; then
+    echo "[cnlab-runtime] the runtime's runc is installed at /opt/cnlab/bin/runc, never at /usr/bin/runc (a host runc is not touched)"
+    RELOCATE_RUNC=1
+    continue
+  fi
   case "${CNLAB_EXCLUDES:-}" in *" $P "*) continue ;; esac # not installed (taken out of the package below)
   if [ -e "$P" ] || [ -L "$P" ]; then
     OWNER=$(dpkg -S "$P" 2>/dev/null | head -1 | cut -d: -f1 || true)
     OWNER1="${OWNER%%,*}"
     if [ "$OWNER" != "cnlab-runtime" ]; then
+      case "$P" in
+        /etc/crio/*|/etc/criu/*|/usr/bin/crio*|/usr/local/bin/crio*|/usr/libexec/crio/*|/usr/local/libexec/crio/*|\
+        /usr/sbin/criu|/usr/bin/criu|/usr/local/sbin/criu|/usr/local/bin/criu|\
+        /usr/lib/systemd/system/crio*|/etc/systemd/system/crio*)
+          # CRI-O and CRIU are customised in the runtime package: they are ours whatever the host has. The host's
+          # file is in the backup; one that no package owns is replaced, one that another package owns is
+          # diverted (dpkg-divert keeps it as <file>.distrib and gives it back when the runtime is removed).
+          if [ -z "$OWNER" ]; then
+            echo "[cnlab-runtime] $P exists on this host (no package): backed up, then replaced by the runtime's file"
+            MOVEASIDE="$MOVEASIDE $P"
+          else
+            echo "[cnlab-runtime] $P belongs to $OWNER1: backed up and diverted so the runtime's file is installed"
+            DIVERT="$DIVERT $P"
+          fi
+          continue
+          ;;
+        /etc/containers/*|/etc/crictl.yaml|/etc/cni/net.d/*)
+          if [ -z "$OWNER" ]; then
+            echo "[cnlab-runtime] $P exists on this host (no package): backed up, then replaced by the runtime's file"
+            MOVEASIDE="$MOVEASIDE $P"
+          else
+            echo "[cnlab-runtime] $P belongs to $OWNER1: kept (backed up) and excluded from the runtime package"
+            AUTOEX="$AUTOEX $P"
+          fi
+          continue
+          ;;
+      esac
       if [ -n "$OWNER1" ] && grep -qxF "pkg $OWNER1" "${CNLAB_DIR:-/var/lib/cnlab-provisioner}/ledger" 2>/dev/null; then
         # a package this provisioner installed itself earlier (a dependency of skopeo, for example): not the host's file
         echo "[cnlab-runtime] $P belongs to $OWNER1, installed earlier by this provisioner: it is kept and excluded from the runtime package"
@@ -324,8 +391,17 @@ if [ "$CLASH" = 1 ]; then
   rm -rf "$WORK"
   exit 1
 fi
+for X in $MOVEASIDE; do sudo rm -f -- "$X"; done # already in the backup
+for X in $DIVERT; do
+  if ! sudo dpkg-divert --package cnlab-runtime --rename --add "$X"; then
+    echo "[cnlab-runtime] could not divert $X (owned by another package); refusing to continue" >&2
+    rm -rf "$WORK"
+    exit 1
+  fi
+  echo "$X" | sudo tee -a "$CNLAB_STATE/diverts" >/dev/null
+done
 EXLIST=$(echo $AUTOEX ${CNLAB_EXCLUDES:-})
-if [ -n "$EXLIST" ]; then
+if [ -n "$EXLIST" ] || [ "$RELOCATE_RUNC" = 1 ]; then
   # dpkg --path-exclude does not skip dpkg's overwrite check (dpkg 1.21 still stops on a file that belongs to
   # another package), so the excluded files are taken out of the package itself. This runs as root: the
   # repacked package keeps every mode, owner and setuid bit of the original.
@@ -335,6 +411,21 @@ if [ -n "$EXLIST" ]; then
     sudo rm -rf "$REPACK"
     rm -rf "$WORK"
     exit 1
+  fi
+  if [ "$RELOCATE_RUNC" = 1 ]; then
+    if [ ! -e "$REPACK/usr/bin/runc" ] && [ ! -L "$REPACK/usr/bin/runc" ]; then
+      echo "[cnlab-runtime] the runtime package has no /usr/bin/runc to relocate" >&2
+      sudo rm -rf "$REPACK"
+      rm -rf "$WORK"
+      exit 1
+    fi
+    sudo mkdir -p "$REPACK/opt/cnlab/bin"
+    sudo mv "$REPACK/usr/bin/runc" "$REPACK/opt/cnlab/bin/runc"
+    if [ -f "$REPACK/DEBIAN/md5sums" ]; then
+      sudo sed -E 's#^([0-9a-f]+  )usr/bin/runc$#\1opt/cnlab/bin/runc#' "$REPACK/DEBIAN/md5sums" | sudo tee "$REPACK/DEBIAN/md5sums.new" >/dev/null
+      sudo mv "$REPACK/DEBIAN/md5sums.new" "$REPACK/DEBIAN/md5sums"
+    fi
+    echo /opt/cnlab/bin/runc | sudo tee "$CNLAB_STATE/runc-path" >/dev/null
   fi
   for X in $EXLIST; do
     sudo rm -f "$REPACK$X"
@@ -359,6 +450,26 @@ fi
 if ! cnlab_apt_install "$DEB"; then
   rm -rf "$WORK"
   exit 1
+fi
+# The private runc should be at least as new as the host's own (Docker's, for example): warn when it is older.
+if [ "$RELOCATE_RUNC" = 1 ]; then
+  PRIV="${CNLAB_PRIVATE_RUNC:-/opt/cnlab/bin/runc}"
+  HOSTRUNC=""
+  # CNLAB_HOST_RUNC overrides the candidates (tests only).
+  for R in ${CNLAB_HOST_RUNC-/usr/bin/runc /usr/sbin/runc /usr/local/sbin/runc}; do
+    if [ -x "$R" ] && [ "$R" != "$PRIV" ]; then HOSTRUNC="$R"; break; fi
+  done
+  if [ -x "$PRIV" ] && [ -n "$HOSTRUNC" ]; then
+    OURV=$("$PRIV" --version 2>/dev/null | sed -n 's/^runc version //p' | head -1 || true)
+    HOSTV=$("$HOSTRUNC" --version 2>/dev/null | sed -n 's/^runc version //p' | head -1 || true)
+    OURV="${OURV%%[-+]*}"
+    HOSTV="${HOSTV%%[-+]*}"
+    if [ -n "$OURV" ] && [ -n "$HOSTV" ] && [ "$OURV" != "$HOSTV" ] && [ "$(printf '%s\n%s\n' "$OURV" "$HOSTV" | sort -V | head -1)" = "$OURV" ]; then
+      echo "WARNING: the runtime's runc $OURV ($PRIV) is older than the host's runc $HOSTV ($HOSTRUNC); continuing, but containers that need a newer runc may fail on CRI-O" >&2
+    else
+      echo "[cnlab-runtime] runc $OURV at $PRIV (host runc ${HOSTV:-unknown} at $HOSTRUNC)"
+    fi
+  fi
 fi`
 
 // osVariantSnippet returns bash that resolves the per-OS artifact variant on the
@@ -399,15 +510,22 @@ echo "[cnlab-runtime] node is Ubuntu ${CNLAB_OS_VID}: using runtime ${@VERSION@}
 }
 
 // configureDropInsCmdPreserve is configureDropInsCmd for a host that already
-// runs other workloads: every file is only created when absent, and an existing
-// CRIU configuration is never edited (the standard script appends allow-uprobes
-// to it and copies runc.conf over default.conf).
+// runs other workloads. The CRI-O and CRIU configuration is the runtime's own
+// whatever the host has: a file of that set that the runtime package did not
+// install is replaced by ours (the install step already backed it up), so the
+// fallbacks below are written and the CRIU allow-uprobes edit applies to our
+// file, never to the host's.
 func configureDropInsCmdPreserve() string {
-	s := configureDropInsCmd()
-	if i := strings.Index(s, "# Pre-existing runc.conf"); i >= 0 {
-		s = s[:i]
-	}
-	return s + "# PreserveExisting: an existing /etc/criu configuration is left as it is.\n"
+	return `set -euo pipefail
+# Host copies of the files below were backed up by the install step; only the ones the runtime package did not
+# install are replaced (a re-run recreates identical fallbacks).
+for F in /etc/crictl.yaml /etc/crio/crio.conf.d/10-paths.conf /etc/crio/crio.conf.d/999-runc.conf \
+         /etc/crio/crio.conf.d/9991-cnlab-runc.conf /etc/crio/crio.conf.d/9999-nvidia.conf /etc/criu/runc.conf /etc/criu/default.conf; do
+  if [ -e "$F" ] && [ "$(dpkg -S "$F" 2>/dev/null | head -1 | cut -d: -f1 || true)" != "cnlab-runtime" ]; then
+    sudo rm -f -- "$F"
+  fi
+done
+` + strings.TrimPrefix(configureDropInsCmd(), "set -euo pipefail\n")
 }
 
 // configureDropInsCmd checks whether each CRI-O / CRIU config file already
@@ -446,9 +564,14 @@ location = "docker.io"
 REGEOF
 fi
 
-# Default OCI runtime drop-in
+# Default OCI runtime drop-in. The install step records a private runc path when the host's
+# /usr/bin/runc belongs to something else (for example Docker's containerd.io).
+CNLAB_RUNC=/usr/bin/runc
+if [ -s "${CNLAB_DIR:-/var/lib/cnlab-provisioner}/runc-path" ]; then
+  CNLAB_RUNC=$(head -1 "${CNLAB_DIR:-/var/lib/cnlab-provisioner}/runc-path")
+fi
 if [ ! -f /etc/crio/crio.conf.d/999-runc.conf ]; then
-  sudo tee /etc/crio/crio.conf.d/999-runc.conf >/dev/null <<'RUNCEOF'
+  sudo tee /etc/crio/crio.conf.d/999-runc.conf >/dev/null <<RUNCEOF
 [crio]
 
   [crio.runtime]
@@ -456,12 +579,24 @@ if [ ! -f /etc/crio/crio.conf.d/999-runc.conf ]; then
 
     [crio.runtime.runtimes]
       [crio.runtime.runtimes.runc]
-        runtime_path = "/usr/bin/runc"
+        runtime_path = "$CNLAB_RUNC"
         runtime_type = "oci"
 
       [crio.runtime.runtimes.nvidia]
         runtime_path = "/usr/bin/nvidia-container-runtime"
         runtime_type = "oci"
+RUNCEOF
+fi
+# A drop-in that sorts after 999-runc.conf wins, so a pre-existing one that names /usr/bin/runc is overridden.
+if [ "$CNLAB_RUNC" != /usr/bin/runc ]; then
+  sudo tee /etc/crio/crio.conf.d/9991-cnlab-runc.conf >/dev/null <<RUNCEOF
+[crio.runtime]
+  default_runtime = "runc"
+
+  [crio.runtime.runtimes]
+    [crio.runtime.runtimes.runc]
+      runtime_path = "$CNLAB_RUNC"
+      runtime_type = "oci"
 RUNCEOF
 fi
 

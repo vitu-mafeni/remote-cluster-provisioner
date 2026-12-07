@@ -110,7 +110,20 @@ if [ -n "$pkgs" ]; then
   fi
 fi
 
-sudo rm -rf "$CNLAB_DIR"
+# CRI-O/CRIU files of other packages that the runtime diverted: give them back now that the runtime is gone.
+if [ -s "$CNLAB_DIR/diverts" ] && ! dpkg -s cnlab-runtime >/dev/null 2>&1; then
+  sort -u "$CNLAB_DIR/diverts" | while IFS= read -r d; do
+    sudo dpkg-divert --package cnlab-runtime --rename --remove "$d" || echo "SAFETY: could not undo the diversion of $d" >&2
+  done
+fi
+
+# The backup of what the runtime replaced is kept: it is the way back.
+sudo find "$CNLAB_DIR" -mindepth 1 -maxdepth 1 ! -name backup -exec rm -rf {} + 2>/dev/null || true
+if [ -d "$CNLAB_DIR/backup" ] && [ -n "$(find "$CNLAB_DIR/backup" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)" ]; then
+  echo "SAFETY: the backup of the host's original runtime files is kept in $CNLAB_DIR/backup"
+else
+  sudo rm -rf "$CNLAB_DIR"
+fi
 echo "node reset complete (PreserveExisting: only what the provisioner added was removed)"
 `
 

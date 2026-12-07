@@ -488,7 +488,7 @@ spec:
    | `gpu-allowlist-busy` | an allow-listed GPU has a compute process | yes |
    | `disk-low` | less than 15% free on the filesystem of `/var/lib` (kubelet would be in DiskPressure) | yes |
    | `existing-config-files` | the host already has the Kubernetes/CRI-O apt definitions, `/etc/default/kubelet` or the kubelet CRI-O drop-in | yes |
-   | `runtime-runc-collision` | `/usr/bin/runc` exists (owned by another package, e.g. Docker's `containerd.io`, or by nobody) and the `cnlab-runtime` package ships its own, which is never overwritten. Fix: `runtimeExcludePaths: ["/usr/bin/runc"]` | no (the exclusion is the fix) |
+| `runtime-runc-relocated` | (information, always shown) the runtime's own runc is installed at `/opt/cnlab/bin/runc` and CRI-O uses it; a host `/usr/bin/runc` (e.g. Docker's `containerd.io`) is never touched, so Docker can be installed or upgraded later without a file conflict. CRI-O and CRIU are the runtime's own: existing CRI-O/containers/CNI/CRIU configuration and runtimes are first backed up to `/var/lib/cnlab-provisioner/backup/<time>/existing-runtime.tgz`; a CRI-O/CRIU file owned by another package is diverted with `dpkg-divert` (given back on teardown). The install warns, and continues, when the private runc is older than the host's runc | not blocking |
    | `kubectl-shadowed` | the `kubectl` on `PATH` is k3s's embedded kubectl (a k3s leftover): it defaults to `/etc/rancher/k3s/k3s.yaml` and ignores `~/.kube/config`, which every kubectl step relies on. Remove or rename that link first | yes |
 
    Warnings and information (not blocking): active `ufw` (with the rules to add), running

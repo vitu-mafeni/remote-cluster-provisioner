@@ -45,9 +45,6 @@ func TestPreserveExistingSamplesMatchTheAPI(t *testing.T) {
 					if c.Spec.Safety.Firewall == nil || !c.Spec.Safety.Firewall.Manage {
 						t.Error("the Hallym host runs a default-deny ufw: the sample must set safety.firewall.manage")
 					}
-					if len(c.Spec.Safety.RuntimeExcludePaths) == 0 {
-						t.Error("the Hallym host's runc belongs to Docker's containerd.io: the sample must set safety.runtimeExcludePaths")
-					}
 					if c.Spec.NodeInfo.SoftwareConfig.CnlabRuntime == nil || c.Spec.NodeInfo.SoftwareConfig.CnlabRuntime.CredentialsRef.Name == "" {
 						t.Error("the runtime package needs registry credentials: the sample must reference them")
 					}
