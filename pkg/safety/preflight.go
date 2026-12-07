@@ -354,12 +354,3 @@ func listSome(items []string, max int) string {
 	}
 	return fmt.Sprintf("%s (+%d more)", strings.Join(items[:max], ", "), len(items)-max)
 }
-
-func contains(list []string, v string) bool {
-	for _, x := range list {
-		if x == v {
-			return true
-		}
-	}
-	return false
-}
