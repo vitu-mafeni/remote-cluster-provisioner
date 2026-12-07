@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	infrav1 "dcn.ssu.ac.kr/infra/api/v1"
 	"dcn.ssu.ac.kr/infra/pkg/safety"
@@ -295,7 +296,8 @@ func WorkspaceSSHNodePortFirewallStep() string {
 // nginxCertScript ensures /etc/nginx/tls/platform.{crt,key} carry siteIP as an IP SAN.
 // It generates a self-signed pair only when neither file exists (or when the pair is
 // the provisioner's own and lacks the SAN); a pair supplied by the operator is never
-// overwritten. It needs $CERT_GENERATED_HOOK (a command, may be ":") defined.
+// overwritten. The provisioner's own pair is also regenerated when it expires
+// within nginxCertRenewBefore; generate_cert sets RENEWED=1.
 func nginxCertScript(siteIP string) string {
 	q := sshhelper.ShellQuote(siteIP)
 	return fmt.Sprintf(`CERT=/etc/nginx/tls/platform.crt
@@ -315,6 +317,7 @@ generate_cert() {
   printf '%%s\n' "$FINGERPRINT" | sudo tee "$CERT_MARKER" >/dev/null
   rm -f "$TMP_CERT_DIR/platform.key" "$TMP_CERT_DIR/platform.crt"
   rmdir "$TMP_CERT_DIR"
+  RENEWED=1
 }
 if [ ! -e "$CERT" ] && [ ! -e "$KEY" ]; then
   generate_cert
@@ -335,6 +338,8 @@ elif [ -e "$CERT_MARKER" ]; then
     fi
   elif ! sudo openssl x509 -in "$CERT" -noout -checkip %[2]s >/dev/null 2>&1; then
     generate_cert
+  elif ! sudo openssl x509 -in "$CERT" -noout -checkend %[3]d >/dev/null 2>&1; then
+    generate_cert
   fi
 elif [ ! -s "$CERT" ] || [ ! -s "$KEY" ]; then
   echo "ERROR: both /etc/nginx/tls/platform.crt and platform.key must exist" >&2
@@ -343,7 +348,45 @@ elif ! sudo openssl x509 -in "$CERT" -noout -checkip %[2]s >/dev/null 2>&1; then
   echo "ERROR: the existing Nginx certificate does not contain the configured IP SAN" >&2
   exit 1
 fi
-`, siteIP, q)
+`, siteIP, q, int(nginxCertRenewBefore.Seconds()))
+}
+
+// nginxCertRenewBefore is how long before expiry the provisioner's own self-signed
+// certificate (valid 365 days) is regenerated.
+const nginxCertRenewBefore = 30 * 24 * time.Hour
+
+// nginxCertRenewStep regenerates the provisioner's own self-signed certificate when
+// it is about to expire and reloads Nginx. It does nothing when the edge proxy is
+// not installed or the certificate was supplied by the operator.
+func nginxCertRenewStep(siteIP string) (string, error) {
+	siteIP, err := ipv4Address("spec.userFacingIP", siteIP)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(`set -eu
+RENEWED=0
+if [ ! -e /etc/nginx/tls/.remote-cluster-provisioner-selfsigned ] || ! sudo test -f %s; then
+  exit 0
+fi
+%s
+if [ "$RENEWED" = 1 ]; then
+  sudo nginx -t
+  sudo systemctl reload nginx
+  echo "renewed the Nginx edge proxy certificate"
+fi`, sshhelper.ShellQuote(nginxManagedConfigPath), nginxCertScript(siteIP)), nil
+}
+
+// RenewEdgeProxyCert renews the provisioner's own self-signed edge proxy
+// certificate when it expires within 30 days.
+func RenewEdgeProxyCert(client *sshhelper.Client, siteIP string) error {
+	step, err := nginxCertRenewStep(siteIP)
+	if err != nil {
+		return err
+	}
+	if output, err := runStep(client, step); err != nil {
+		return sshhelper.StepError("renewing the Nginx edge proxy certificate", err, output)
+	}
+	return nil
 }
 
 func nginxEdgeProxyInstallStep(siteIP, nodeIP string) (string, error) {

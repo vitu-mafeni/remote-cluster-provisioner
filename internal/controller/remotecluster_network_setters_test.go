@@ -39,6 +39,7 @@ func TestMLPlatformNetworkSetters(t *testing.T) {
 				"NEXT_PUBLIC_KC_URL":                    "https://203.0.113.10",
 				"NEXT_PUBLIC_QUOTA_API":                 "https://203.0.113.10/api",
 				"NEXT_PUBLIC_ADMIN_EXTERNAL_MONITORING": "https://203.0.113.10:8443/",
+				"GRAFANA_PUBLIC_URL":                    "https://203.0.113.10:8445",
 				"EG_KERNELSPECS_NFS_SERVER":             "10.0.0.5",
 			},
 		},
@@ -51,6 +52,40 @@ func TestMLPlatformNetworkSetters(t *testing.T) {
 				t.Errorf("mlPlatformNetworkSetters() = %#v, want %#v", got, tt.want)
 			}
 		})
+	}
+}
+
+// spec.host is the SSH address and can be a NATed public IP: the NFS server and
+// the node address must be the internal control-plane IP from the join command.
+func TestMLPlatformNetworkSettersUseInternalNodeIPFromJoinCommand(t *testing.T) {
+	cluster := node("cp", "c1", "control-plane")
+	cluster.Spec.Host = "34.158.196.82"
+	cluster.Spec.UserFacingIP = "203.0.113.10"
+	cluster.Status.JoinCommand = "kubeadm join 172.168.0.206:6443 --token abcdef.0123456789abcdef --discovery-token-ca-cert-hash sha256:00"
+
+	got := mlPlatformNetworkSetters(cluster)
+	if got["EG_KERNELSPECS_NFS_SERVER"] != "172.168.0.206" || got["NODE_IP"] != "172.168.0.206" {
+		t.Errorf("NFS server / NODE_IP = %q / %q, want the join-command address 172.168.0.206",
+			got["EG_KERNELSPECS_NFS_SERVER"], got["NODE_IP"])
+	}
+	if got["JUPYTERHUB_PUBLIC_URL"] != "https://203.0.113.10" {
+		t.Errorf("JUPYTERHUB_PUBLIC_URL = %q", got["JUPYTERHUB_PUBLIC_URL"])
+	}
+
+	cluster.Spec.UserFacingIP = ""
+	got = mlPlatformNetworkSetters(cluster)
+	if got["EG_KERNELSPECS_NFS_SERVER"] != "172.168.0.206" {
+		t.Errorf("NFS server = %q, want 172.168.0.206", got["EG_KERNELSPECS_NFS_SERVER"])
+	}
+	if got["NEXT_PUBLIC_KC_URL"] != "http://34.158.196.82:30090" {
+		t.Errorf("browser URLs must keep using spec.host, got %q", got["NEXT_PUBLIC_KC_URL"])
+	}
+
+	// The cached join command is used while the status is not yet written.
+	cluster.Status.JoinCommand = ""
+	cluster.Annotations = map[string]string{annotationJoinCmdCache: "kubeadm join 10.8.0.1:6443 --token a.b"}
+	if got := controlPlaneNodeIP(cluster); got != "10.8.0.1" {
+		t.Errorf("controlPlaneNodeIP from cached join command = %q, want 10.8.0.1", got)
 	}
 }
 

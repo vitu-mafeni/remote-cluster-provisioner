@@ -62,7 +62,10 @@ var nodeprovisionnetconfigCRD string
 // controlPlaneJobResult carries the outcome of a background control-plane init goroutine.
 type controlPlaneJobResult struct {
 	joinCommand string
-	err         error
+	// nginxUserFacingIP is the spec.userFacingIP this run installed the Nginx edge
+	// proxy for in its Post-Init phase ("" when it did not run that phase).
+	nginxUserFacingIP string
+	err               error
 }
 
 // RemoteClusterReconciler reconciles a RemoteCluster object.
@@ -356,6 +359,10 @@ func (r *RemoteClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			}
 
 			if cluster.Annotations[annotationNginxUserFacingIP] != cluster.Spec.UserFacingIP {
+				if safety.Enabled(withEffectiveVPNMode(cluster)) {
+					return r.softFail(ctx, cluster, "NginxProxyUnsupportedInPreserveExisting",
+						fmt.Errorf("changing spec.userFacingIP requires modifying the host Nginx configuration, which is not supported with spec.safety.mode=%s", safety.ModePreserveExisting))
+				}
 				if err := r.syncNginxEdgeProxy(ctx, cluster); err != nil {
 					return r.softFail(ctx, cluster, "NginxProxySyncFailed", err)
 				}
@@ -370,6 +377,11 @@ func (r *RemoteClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				log.Info("Kubeadm bootstrap token due for refresh")
 				if _, err := r.refreshJoinToken(ctx, cluster); err != nil {
 					log.Error(err, "refreshing join token (non-fatal)")
+				}
+				// Same daily cadence: renew the provisioner's own self-signed Nginx
+				// certificate before it expires (a no-op for any other certificate).
+				if err := r.renewNginxEdgeProxyCert(ctx, cluster); err != nil {
+					log.Error(err, "renewing the Nginx edge proxy certificate (non-fatal)")
 				}
 			} else if ts, ok := cluster.Annotations[annotationJoinTokenRefreshedAt]; ok {
 				if t, err := time.Parse(time.RFC3339, ts); err == nil {
@@ -595,7 +607,11 @@ func (r *RemoteClusterReconciler) reconcileControlPlane(
 					r.controlPlaneProgress.Store(key, phaseIdx)
 				}
 			}, runtimeCfg)
-			ch <- controlPlaneJobResult{joinCommand: joinCommand, err: err}
+			res := controlPlaneJobResult{joinCommand: joinCommand, err: err}
+			if startPhase <= kubeadm.CPPhasePostInit {
+				res.nginxUserFacingIP = clusterCopy.Spec.UserFacingIP
+			}
+			ch <- res
 		}()
 
 		log.Info("Control plane init goroutine started", "startPhase", startPhase)
@@ -630,12 +646,20 @@ func (r *RemoteClusterReconciler) reconcileControlPlane(
 		// Persist init-complete + join command BEFORE attempting post-init steps.
 		// If createClusterRepo or setStatus fails below, the next reconcile detects
 		// annotationCPInitComplete and retries only the post-init steps, not kubeadm.
-		if patchErr := r.patchAnnotations(ctx, cluster, map[string]string{
+		initAnnotations := map[string]string{
 			annotationLastCompletedPhaseCP: "-1",
 			annotationCPInitComplete:       "true",
 			annotationJoinCmdCache:         res.joinCommand,
-		}); patchErr != nil {
+		}
+		// The Post-Init phase already installed the Nginx edge proxy for this address:
+		// record it so the first Ready reconcile does not run the whole install again.
+		if res.nginxUserFacingIP != "" {
+			initAnnotations[annotationNginxUserFacingIP] = res.nginxUserFacingIP
+		}
+		if patchErr := r.patchAnnotations(ctx, cluster, initAnnotations); patchErr != nil {
 			log.Error(patchErr, "Failed to persist cp-init-complete annotation")
+		} else if res.nginxUserFacingIP != "" {
+			ensureAnnotations(cluster)[annotationNginxUserFacingIP] = res.nginxUserFacingIP
 		}
 
 		return r.completeControlPlane(ctx, cluster, res.joinCommand)
@@ -1859,9 +1883,7 @@ func (r *RemoteClusterReconciler) syncNginxEdgeProxy(ctx context.Context, cluste
 		if err != nil {
 			return fmt.Errorf("resolving control-plane node IP for the Nginx HTTPS edge proxy: %w", err)
 		}
-		// The effective cluster carries the recorded safety mode, so a PreserveExisting
-		// host only gets the provisioner's conf.d file added to its existing Nginx.
-		if err := kubeadm.ConfigureEdgeProxy(sshClient, withEffectiveVPNMode(cluster), nodeIP); err != nil {
+		if err := kubeadm.ConfigureEdgeProxy(sshClient, cluster, nodeIP); err != nil {
 			return err
 		}
 	}
@@ -1877,6 +1899,23 @@ func (r *RemoteClusterReconciler) syncNginxEdgeProxy(ctx context.Context, cluste
 		ensureAnnotations(cluster)[annotationNginxUserFacingIP] = cluster.Spec.UserFacingIP
 	}
 	return nil
+}
+
+// renewNginxEdgeProxyCert renews the provisioner's self-signed edge proxy
+// certificate when it is close to expiry. It only runs once the proxy is
+// installed for the current spec.userFacingIP.
+func (r *RemoteClusterReconciler) renewNginxEdgeProxyCert(ctx context.Context, cluster *infrav1.RemoteCluster) error {
+	if cluster.Spec.UserFacingIP == "" || cluster.Annotations[annotationNginxUserFacingIP] != cluster.Spec.UserFacingIP {
+		return nil
+	}
+	sshCtx, cancel := context.WithTimeout(ctx, sshOperationTimeout)
+	defer cancel()
+	sshClient, err := r.getSSHClient(sshCtx, cluster)
+	if err != nil {
+		return fmt.Errorf("connecting to renew the Nginx edge proxy certificate: %w", err)
+	}
+	defer func() { _ = sshClient.Conn.Close() }()
+	return kubeadm.RenewEdgeProxyCert(sshClient, cluster.Spec.UserFacingIP)
 }
 
 // completeControlPlane runs the post-kubeadm steps: createClusterRepo, status update,
@@ -3081,6 +3120,8 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 	log := logf.FromContext(ctx)
 	log.Info("Creating Platform Core PackageVariants", "remotecluster", cluster.Name)
 
+	nodeIP := controlPlaneNodeIP(cluster)
+
 	variants := []packageVariantSpec{
 		{
 			name: "remote-cluster-provisioner-variant-" + cluster.Spec.ClusterName,
@@ -3176,6 +3217,22 @@ func (r *RemoteClusterReconciler) createCorePackageVariants(ctx context.Context,
 			annotations: map[string]interface{}{
 				"approval.nephio.org/policy": "initial",
 			},
+			setters: func() map[string]string {
+				m := map[string]string{
+					// In-cluster service defaults — override via PlatformVariables
+					// when monitoring or an external Postgres is used.
+					"EG_KERNELSPECS_NFS_SERVER": nodeIP,
+				}
+				for key, value := range mlPlatformNetworkSetters(cluster) {
+					m[key] = value
+				}
+				// PlatformVariables override any default above, including credentials
+				// and any network location that differs from the computed values.
+				for _, pv := range cluster.Spec.NodeInfo.SoftwareConfig.PlatformVariables {
+					m[pv.Key] = pv.Value
+				}
+				return m
+			}(),
 		},
 
 		{
@@ -3443,14 +3500,31 @@ func (r *RemoteClusterReconciler) createOverlaysPlusPostInstallPackageVariants(c
 	return r.upsertPackageVariants(ctx, cluster, variantsOverlays)
 }
 
+// controlPlaneNodeIP is the control plane's internal address: the endpoint of its
+// join command, which is the kubeadm advertise address (the VPN IP, or the private
+// IP without a VPN). The NFS exports and the Nginx upstream use that address.
+// spec.host is only the SSH address and may be a NATed public IP or a DNS name the
+// node cannot mount from, so it is used only before a join command exists.
+func controlPlaneNodeIP(cluster *infrav1.RemoteCluster) string {
+	for _, cmd := range []string{cluster.Status.JoinCommand, cluster.Annotations[annotationJoinCmdCache]} {
+		if ip := kubeadm.NFSServerFromJoinCommand(cmd); ip != "" {
+			return ip
+		}
+	}
+	return cluster.Spec.Host
+}
+
 func mlPlatformNetworkSetters(cluster *infrav1.RemoteCluster) map[string]string {
+	// Browser-facing URLs use spec.host (the address users reach); in-cluster
+	// consumers (the kernelspecs NFS mount) use the internal node address.
 	host := cluster.Spec.Host
+	nodeIP := controlPlaneNodeIP(cluster)
 	setters := map[string]string{
 		"JUPYTERHUB_PUBLIC_URL":                 "http://" + host + ":30080",
 		"NEXT_PUBLIC_KC_URL":                    "http://" + host + ":30090",
 		"NEXT_PUBLIC_QUOTA_API":                 "http://" + host + ":30082",
 		"NEXT_PUBLIC_ADMIN_EXTERNAL_MONITORING": "http://" + host + ":30802/",
-		"EG_KERNELSPECS_NFS_SERVER":             host,
+		"EG_KERNELSPECS_NFS_SERVER":             nodeIP,
 	}
 	if cluster.Spec.UserFacingIP == "" {
 		return setters
@@ -3458,11 +3532,16 @@ func mlPlatformNetworkSetters(cluster *infrav1.RemoteCluster) map[string]string 
 
 	siteIP := cluster.Spec.UserFacingIP
 	setters["SITE_IP"] = siteIP
-	setters["NODE_IP"] = host
+	setters["NODE_IP"] = nodeIP
 	setters["JUPYTERHUB_PUBLIC_URL"] = "https://" + siteIP
 	setters["NEXT_PUBLIC_KC_URL"] = "https://" + siteIP
 	setters["NEXT_PUBLIC_QUOTA_API"] = "https://" + siteIP + "/api"
 	setters["NEXT_PUBLIC_ADMIN_EXTERNAL_MONITORING"] = "https://" + siteIP + ":8443/"
+	// Grafana is embedded by the browser (iframes) from the HTTPS portal, so its
+	// browser-facing address must be HTTPS too, or it is blocked as mixed content.
+	// GRAFANA_URL itself stays as it is: quota-api also calls it server-side, and
+	// that call would fail certificate verification against the self-signed proxy.
+	setters["GRAFANA_PUBLIC_URL"] = "https://" + siteIP + ":8445"
 	return setters
 }
 
@@ -3589,6 +3668,9 @@ func (r *RemoteClusterReconciler) packageVariantOwner(ctx context.Context, name 
 // between the two names when the other cluster later goes away.
 func (r *RemoteClusterReconciler) resolvePackageVariantName(ctx context.Context, cluster *infrav1.RemoteCluster, base string) (string, error) {
 	me := cluster.Spec.ClusterName
+	if legacy, err := r.legacyPackageVariantName(ctx, cluster, base); err != nil || legacy != "" {
+		return legacy, err
+	}
 	baseOwner, baseExists, err := r.packageVariantOwner(ctx, base)
 	if err != nil {
 		return "", err
@@ -3613,6 +3695,38 @@ func (r *RemoteClusterReconciler) resolvePackageVariantName(ctx context.Context,
 	logf.FromContext(ctx).Info("PackageVariant base name belongs to another cluster — using a per-cluster name",
 		"base", base, "owner", baseOwner, "name", scoped, "clusterName", me)
 	return scoped, nil
+}
+
+// legacyPackageVariantName returns the pre-unique name ("ml-system-variant") of a
+// variant now named "<name>-<clusterName>", when this cluster still owns an object
+// under that old name and none under the new one. Clusters created before variant
+// names carried the cluster name keep updating their existing variants instead of
+// getting a second PackageVariant for the same downstream package. An old object
+// is this cluster's when its cluster label names it, or (unlabelled, older still)
+// when its downstream repo is this cluster's repo. It returns "" otherwise.
+func (r *RemoteClusterReconciler) legacyPackageVariantName(ctx context.Context, cluster *infrav1.RemoteCluster, name string) (string, error) {
+	me := cluster.Spec.ClusterName
+	legacy := strings.TrimSuffix(name, "-"+me)
+	if me == "" || legacy == name || legacy == "" {
+		return "", nil
+	}
+	if _, exists, err := r.packageVariantOwner(ctx, name); err != nil || exists {
+		return "", err
+	}
+	pv := &unstructured.Unstructured{}
+	pv.SetGroupVersionKind(packageVariantGVK)
+	if err := r.Get(ctx, types.NamespacedName{Namespace: packageVariantNamespace, Name: legacy}, pv); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("looking up PackageVariant %q: %w", legacy, err)
+	}
+	owner, labelled := pv.GetLabels()[remoteClusterLabelKey]
+	repo, _, _ := unstructured.NestedString(pv.Object, "spec", "downstream", "repo")
+	if (labelled && owner == me) || (!labelled && repo == me) {
+		return legacy, nil
+	}
+	return "", nil
 }
 
 // resolveCnlabRuntimeConfig resolves pkgruntime.Config from the cluster's SoftwareConfig.
