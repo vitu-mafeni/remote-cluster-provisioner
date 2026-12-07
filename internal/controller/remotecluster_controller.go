@@ -356,10 +356,6 @@ func (r *RemoteClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			}
 
 			if cluster.Annotations[annotationNginxUserFacingIP] != cluster.Spec.UserFacingIP {
-				if safety.Enabled(withEffectiveVPNMode(cluster)) {
-					return r.softFail(ctx, cluster, "NginxProxyUnsupportedInPreserveExisting",
-						fmt.Errorf("changing spec.userFacingIP requires modifying the host Nginx configuration, which is not supported with spec.safety.mode=%s", safety.ModePreserveExisting))
-				}
 				if err := r.syncNginxEdgeProxy(ctx, cluster); err != nil {
 					return r.softFail(ctx, cluster, "NginxProxySyncFailed", err)
 				}
@@ -1863,7 +1859,9 @@ func (r *RemoteClusterReconciler) syncNginxEdgeProxy(ctx context.Context, cluste
 		if err != nil {
 			return fmt.Errorf("resolving control-plane node IP for the Nginx HTTPS edge proxy: %w", err)
 		}
-		if err := kubeadm.ConfigureEdgeProxy(sshClient, cluster, nodeIP); err != nil {
+		// The effective cluster carries the recorded safety mode, so a PreserveExisting
+		// host only gets the provisioner's conf.d file added to its existing Nginx.
+		if err := kubeadm.ConfigureEdgeProxy(sshClient, withEffectiveVPNMode(cluster), nodeIP); err != nil {
 			return err
 		}
 	}

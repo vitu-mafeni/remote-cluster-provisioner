@@ -616,9 +616,6 @@ func InitializeControlPlane(client *sshhelper.Client, cluster *infrav1.RemoteClu
 	safe := safety.Enabled(cluster)
 	var sp safety.Params
 	if safe {
-		if cluster.Spec.UserFacingIP != "" {
-			return "", fmt.Errorf("spec.userFacingIP requires installing Nginx and host TLS files, which is not supported with spec.safety.mode=%s", safety.ModePreserveExisting)
-		}
 		if sp, err = prepareSafety(client, cluster, startPhase); err != nil {
 			return "", err
 		}
@@ -700,21 +697,34 @@ func InitializeControlPlane(client *sshhelper.Client, cluster *infrav1.RemoteClu
 	if !safe || sp.ManageFirewall {
 		postInitSteps = append(postInitSteps, ufwAllowRulesStep("allow 30000:32767/tcp"))
 	}
+	// The Nginx HTTPS edge proxy. Under PreserveExisting an Nginx the host already
+	// runs is kept: only the provisioner's conf.d file is added (see
+	// nginxEdgeProxySafeInstallStep), and its read-only preflight is put in front of
+	// the safe Cleanup phase below, since that phase replaces cleanupSteps.
+	var edgeProxySafePreflight string
 	if cluster.Spec.UserFacingIP != "" {
-		edgeProxyStep, err := nginxEdgeProxyInstallStep(cluster.Spec.UserFacingIP, nodeIP)
+		installStep := nginxEdgeProxyInstallStep
+		if safe {
+			installStep = nginxEdgeProxySafeInstallStep
+			if edgeProxySafePreflight, err = nginxEdgeProxySafePreflightStep(cluster.Spec.UserFacingIP); err != nil {
+				return "", err
+			}
+		} else {
+			cleanupSteps = append([]string{nginxEdgeProxyPreflightStep()}, cleanupSteps...)
+		}
+		edgeProxyStep, err := installStep(cluster.Spec.UserFacingIP, nodeIP)
 		if err != nil {
 			return "", err
 		}
-		cleanupSteps = append([]string{nginxEdgeProxyPreflightStep()}, cleanupSteps...)
-		postInitSteps = append(postInitSteps,
-			edgeProxyStep,
-			ufwAllowRulesStep(
+		postInitSteps = append(postInitSteps, edgeProxyStep)
+		if !safe || sp.ManageFirewall {
+			postInitSteps = append(postInitSteps, ufwAllowRulesStep(
 				"allow 80/tcp",
 				"allow 443/tcp",
 				"allow 8443:8448/tcp",
 				"allow 8450/tcp",
-			),
-		)
+			))
+		}
 	}
 
 	crioInstallSteps := pkgruntime.InstallSteps(runtimeCfg)
@@ -996,6 +1006,9 @@ EOF`,
 
 	if safe {
 		phases = safeCPPhases(phases, sp, nodeIP)
+		if edgeProxySafePreflight != "" {
+			phases[0].Steps = append([]string{edgeProxySafePreflight}, phases[0].Steps...)
+		}
 	}
 	if phaseHookForTest != nil {
 		return "", phaseHookForTest(phases)

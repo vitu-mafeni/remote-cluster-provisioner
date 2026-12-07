@@ -147,24 +147,130 @@ fi
 	}
 }
 
-func TestInitializeControlPlaneRejectsNginxWithPreserveExisting(t *testing.T) {
-	stubs := sshtest.NewStubs(t)
-	stubs.Write("ip", `#!/bin/sh
+func TestInitializeControlPlaneAddsNginxConfigOnlyWithPreserveExisting(t *testing.T) {
+	for _, manage := range []bool{false, true} {
+		stubs := sshtest.NewStubs(t)
+		stubs.Write("ip", `#!/bin/sh
 if [ "$1" = "-4" ]; then
   echo "1.1.1.1 via 10.0.0.1 dev eth0 src 10.0.0.5"
 else
   echo "2: eth0 inet 10.0.0.5/24 scope global eth0"
 fi
 `)
-	cluster := &infrav1.RemoteCluster{}
-	cluster.Spec.DisableVPN = true
-	cluster.Spec.UserFacingIP = "203.0.113.10"
-	cluster.Spec.NodeInfo.SoftwareConfig.KubernetesVersion = "1.34.0"
-	cluster.Spec.Safety = &infrav1.SafetyConfig{Mode: safety.ModePreserveExisting}
+		cluster := &infrav1.RemoteCluster{}
+		cluster.Spec.DisableVPN = true
+		cluster.Spec.UserFacingIP = "203.0.113.10"
+		cluster.Spec.NodeInfo.SoftwareConfig.KubernetesVersion = "1.34.0"
+		cluster.Spec.Safety = &infrav1.SafetyConfig{Mode: safety.ModePreserveExisting}
+		if manage {
+			cluster.Spec.Safety.Firewall = &infrav1.SafetyFirewall{Manage: true}
+		}
+		wantErr := errors.New("captured phases")
+		var got []ProvisionPhase
+		phaseHookForTest = func(phases []ProvisionPhase) error {
+			got = phases
+			return wantErr
+		}
+		t.Cleanup(func() { phaseHookForTest = nil })
 
-	_, err := InitializeControlPlane(fakeNode(t, stubs), cluster, 0, nil, pkgruntime.Config{})
-	if err == nil || !strings.Contains(err.Error(), "not supported with spec.safety.mode=PreserveExisting") {
-		t.Fatalf("InitializeControlPlane error = %v, want PreserveExisting compatibility error", err)
+		// startPhase 1 skips the host preflight (no real host behind the fake node).
+		_, err := InitializeControlPlane(fakeNode(t, stubs), cluster, 1, nil, pkgruntime.Config{})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("InitializeControlPlane error = %v, want hook error", err)
+		}
+
+		cleanup := strings.Join(got[0].Steps, "\n")
+		if got[0].Name != "Cleanup" || !strings.Contains(got[0].Steps[0], "cnlab_nginx_existing") {
+			t.Fatal("PreserveExisting Nginx preflight must be the first Cleanup step")
+		}
+		if strings.Contains(cleanup, "refusing to replace host proxy configuration") {
+			t.Fatal("PreserveExisting must not run the standard preflight that refuses an existing Nginx")
+		}
+		postInit := phaseText(t, got, "Post-Init")
+		for _, want := range []string{"cnlab_nginx_existing", "rollback", "conflicting server name", "systemctl reload nginx", "cnlab_apt_install nginx"} {
+			if !strings.Contains(postInit, want) {
+				t.Errorf("PreserveExisting Post-Init Nginx step missing %q", want)
+			}
+		}
+		for _, banned := range []string{"apt-get install -y nginx", "apt-get update", "\nsudo install -d -m 700 /etc/nginx/tls"} {
+			if strings.Contains(postInit, banned) {
+				t.Errorf("PreserveExisting Post-Init must not contain %q", banned)
+			}
+		}
+		if has := strings.Contains(postInit, "allow 443/tcp"); has != manage {
+			t.Errorf("firewall.manage=%t: HTTPS ufw rules present = %t", manage, has)
+		}
+	}
+}
+
+func TestNginxSafeStepsAreValidShell(t *testing.T) {
+	pre, err := nginxEdgeProxySafePreflightStep("203.0.113.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	install, err := nginxEdgeProxySafeInstallStep("203.0.113.10", "10.0.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, script := range map[string]string{"safe preflight": pre, "safe install": install} {
+		cmd := exec.Command("bash", "-n")
+		cmd.Stdin = strings.NewReader(script)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("%s step has invalid shell syntax: %v\n%s", name, err, output)
+		}
+	}
+	if _, err := nginxEdgeProxySafePreflightStep("not-an-ip"); err == nil {
+		t.Error("safe preflight must reject an invalid user-facing IP")
+	}
+}
+
+// TestNginxExistingChecks runs the read-only checks against stubbed host tools.
+func TestNginxExistingChecks(t *testing.T) {
+	const (
+		ours    = "/etc/nginx/conf.d/remote-cluster-provisioner.conf"
+		include = "# configuration file /etc/nginx/nginx.conf:\nhttp {\n    include /etc/nginx/conf.d/*.conf;\n}\n"
+	)
+	cases := []struct {
+		name, active, dump, ss string
+		nginxTFails            bool
+		wantRefusal            string
+	}{
+		{name: "existing nginx with other sites", active: "0", dump: include + "# configuration file /etc/nginx/sites-enabled/app:\nserver {\n    server_name app.example.org;\n}\n",
+			ss: `LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=1,fd=6))`},
+		{name: "our own earlier config is not a clash", active: "0", dump: include + "# configuration file " + ours + ":\nserver {\n    server_name 203.0.113.10;\n}\n"},
+		{name: "not running", active: "3", dump: include, wantRefusal: "not running"},
+		{name: "invalid host config", active: "0", dump: include, nginxTFails: true, wantRefusal: "already invalid"},
+		{name: "conf.d not included", active: "0", dump: "# configuration file /etc/nginx/nginx.conf:\nhttp {}\n", wantRefusal: "does not include /etc/nginx/conf.d"},
+		{name: "server_name clash", active: "0", dump: include + "# configuration file /etc/nginx/sites-enabled/site:\nserver {\n    server_name example.org 203.0.113.10;\n}\n", wantRefusal: "/etc/nginx/sites-enabled/site already has a server block"},
+		{name: "port owned by another process", active: "0", dump: include, ss: `LISTEN 0 4096 *:8443 *:* users:(("java",pid=9,fd=3))`, wantRefusal: "in use by another process"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stubs := sshtest.NewStubs(t)
+			stubs.Write("sudo", "#!/bin/bash\nexec \"$@\"\n")
+			stubs.Write("systemctl", "#!/bin/bash\nexit "+tc.active+"\n")
+			nginxT := "exit 0"
+			if tc.nginxTFails {
+				nginxT = "echo 'emerg: unknown directive' >&2; exit 1"
+			}
+			stubs.Write("nginx", "#!/bin/bash\nif [ \"$1\" = -T ]; then printf '%b' '"+tc.dump+"'; exit 0; fi\n"+nginxT+"\n")
+			// ss is asked one port at a time ("sport = :PORT"); answer with tc.ss when it listens there.
+			stubs.Write("ss", "#!/bin/bash\nline='"+tc.ss+"'\np=\"${*: -1}\"; p=${p##*:}\ncase \"$line\" in *\":$p \"*) echo \"$line\" ;; esac\n")
+
+			script := "set -eu\nSITE_IP=203.0.113.10\nCONFIG=" + ours + "\n" + nginxSafeCheckFuncs + "cnlab_nginx_existing\necho CHECKS-OK\n"
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Env = stubs.Env()
+			out, err := cmd.CombinedOutput()
+			if tc.wantRefusal == "" {
+				if err != nil || !strings.Contains(string(out), "CHECKS-OK") {
+					t.Fatalf("checks refused an acceptable host: %v\n%s", err, out)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(string(out), safety.RefusedMarker) || !strings.Contains(string(out), tc.wantRefusal) {
+				t.Fatalf("want refusal %q with %s, got err=%v\n%s", tc.wantRefusal, safety.RefusedMarker, err, out)
+			}
+		})
 	}
 }
 
