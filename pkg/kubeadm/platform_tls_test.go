@@ -651,7 +651,10 @@ func TestPlatformTLSInstallStep(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("install step: invalid shell: %v\n%s", err, out)
 	}
-	for _, want := range []string{"OnCalendar=*-*-* 00/6:00:00", "Persistent=true", "enable --now cnlab-platform-tls.timer",
+	for _, want := range []string{"OnCalendar=*-*-* 00/6:00:00", "Persistent=true", "OnBootSec=2min",
+		"systemctl enable cnlab-platform-tls.timer", "systemctl restart cnlab-platform-tls.timer",
+		"systemctl start cnlab-platform-tls.timer", "systemctl start cnlab-platform-tls.service",
+		"journalctl -u cnlab-platform-tls.service",
 		"flock 9", "PT_SITE_IP=210.115.224.150", "PT_ACME=1", legoSHA256Amd64, "lego_" + legoVersion + "_linux_$arch.tar.gz"} {
 		if !strings.Contains(step, want) {
 			t.Errorf("install step missing %q", want)

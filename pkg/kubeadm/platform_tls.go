@@ -505,6 +505,7 @@ const platformTLSTimerUnit = `# Managed by remote-cluster-provisioner.
 Description=Renew the platform HTTPS certificate every 6 hours
 
 [Timer]
+OnBootSec=2min
 OnCalendar=*-*-* 00/6:00:00
 RandomizedDelaySec=20m
 Persistent=true
@@ -514,7 +515,11 @@ WantedBy=timers.target
 `
 
 // platformTLSInstallStep installs (or updates) renew.sh and its systemd timer
-// on the control-plane host, then runs one pass now. Renewal then keeps working
+// on the control-plane host, enables and starts the timer (restarting it when
+// the units changed, so a new schedule applies at once), then starts the
+// service so the first pass runs right away through systemd (its output is in
+// the journal; on failure the last lines are printed for the controller). The
+// timer also fires 2 minutes after every boot. Renewal then keeps working
 // on the host even while the controller is down — needed for ~6-day
 // Let's Encrypt certificates.
 func platformTLSInstallStep(siteIP, acmeServer string) (string, error) {
@@ -547,8 +552,16 @@ put "$TMP/timer" ` + platformTLSTimer + ` 644
 if [ "$CHANGED" = 1 ]; then
   sudo systemctl daemon-reload
 fi
-sudo systemctl enable --now ` + platformTLSUnit + `.timer >/dev/null
-sudo ` + platformTLSRenew, nil
+sudo systemctl enable ` + platformTLSUnit + `.timer >/dev/null 2>&1
+if [ "$CHANGED" = 1 ]; then
+  sudo systemctl restart ` + platformTLSUnit + `.timer
+else
+  sudo systemctl start ` + platformTLSUnit + `.timer
+fi
+if ! sudo systemctl start ` + platformTLSUnit + `.service; then
+  sudo journalctl -u ` + platformTLSUnit + `.service -n 40 --no-pager -o cat 2>/dev/null || true
+  exit 1
+fi`, nil
 }
 
 // RenewEdgeProxyCert installs the unattended renewal on the control-plane host

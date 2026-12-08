@@ -393,9 +393,11 @@ Key fields to get right:
     new one). Clusters created before this existed (self-signed certificate) are moved over on the
     next reconcile.
   - **Unattended renewal** — `/usr/local/libexec/cnlab-platform-tls/renew.sh`, run by the systemd
-    timer `cnlab-platform-tls.timer` every 6 hours on the control-plane host, so certificates are
-    renewed even while the controller is down. The controller rewrites the script and timer when
-    the settings change and also runs a pass daily. `sudo systemctl start cnlab-platform-tls` runs
+    timer `cnlab-platform-tls.timer` every 6 hours and 2 minutes after every boot on the
+    control-plane host, so certificates are renewed even while the controller is down. The timer
+    is enabled and started as soon as it is installed, and the first pass runs immediately through
+    `cnlab-platform-tls.service`. The controller rewrites the script and units when the settings
+    change (restarting the timer so the change applies at once) and also runs a pass daily. `sudo systemctl start cnlab-platform-tls` runs
     one now; `journalctl -u cnlab-platform-tls` shows what it did.
   - **Operator certificates** — a pair you supplied is never replaced, and never by Let's Encrypt.
     If you also supply an issuing CA (`platform-issuing-ca.crt` / `.key`, signed by your own root in
