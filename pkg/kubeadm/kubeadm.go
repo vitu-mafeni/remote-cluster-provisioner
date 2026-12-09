@@ -660,7 +660,7 @@ func InitializeControlPlane(client *sshhelper.Client, cluster *infrav1.RemoteClu
 			sshhelper.ShellQuote("infra.dcn.ssu.ac.kr/hardware-type="+nsHardwareType),
 		)
 	}
-	postInitLabelCmd += " && kubectl label nodes --all infra.dcn.ssu.ac.kr/worker=true --overwrite"
+	postInitLabelCmd += " && kubectl label nodes --all infra.dcn.ssu.ac.kr/worker=true " + HostGatewayReadyLabel + " --overwrite"
 	if safe && nsHardwareType == "gpu" {
 		// gpu=on would start the GPU device plugin, which advertises every GPU of the
 		// host. Record the allow-list instead and leave the exposure to a human.
@@ -1396,6 +1396,7 @@ sudo systemctl restart crio || { sudo journalctl -xeu crio.service --no-pager >&
 			sshhelper.ShellQuote(nodeName), sshhelper.ShellQuote("hardware-type="+cluster.Spec.NodeInfo.HardwareType),
 		)
 	}
+	labelAndTaintCmd += fmt.Sprintf(" && kubectl label node %s %s --overwrite", sshhelper.ShellQuote(nodeName), HostGatewayReadyLabel)
 	if safe && strings.EqualFold(cluster.Spec.NodeInfo.HardwareType, "gpu") {
 		labelAndTaintCmd = strings.Replace(labelAndTaintCmd, " gpu=on ", " ", 1) + " && " + gpuAllowlistCmd(sp, "node "+sshhelper.ShellQuote(nodeName))
 	}

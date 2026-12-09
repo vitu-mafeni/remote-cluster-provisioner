@@ -1377,6 +1377,8 @@ func (r *NodeProvisionReconciler) reconcileJoining(ctx context.Context, np *mlv1
 		// during cluster init) to schedule image pre-pull pods on the right nodes.
 		// Mirrors the labeling done by RemoteCluster reconcileWorker for SSH-joined nodes.
 		found.Labels["infra.dcn.ssu.ac.kr/worker"] = "true"
+		// Storage host-gateway readiness — required on every provisioned node.
+		found.Labels["storage.cnlab.ai/host-gateway-ready"] = "true"
 		hwType := "cpu"
 		if gpu {
 			hwType = "gpu"

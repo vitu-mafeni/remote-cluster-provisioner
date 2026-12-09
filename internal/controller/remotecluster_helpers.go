@@ -38,6 +38,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	infrav1 "dcn.ssu.ac.kr/infra/api/v1"
+	"dcn.ssu.ac.kr/infra/pkg/kubeadm"
 	sshhelper "dcn.ssu.ac.kr/infra/pkg/ssh"
 )
 
@@ -587,8 +588,8 @@ func (r *RemoteClusterReconciler) labelWorkerNode(ctx context.Context, cluster *
 	}
 
 	labelCmd := fmt.Sprintf(
-		"kubectl label node %s infra.dcn.ssu.ac.kr/worker=true infra.dcn.ssu.ac.kr/hardware-type=%s --overwrite",
-		shQuote(nodeName), shQuote(hwLabel),
+		"kubectl label node %s infra.dcn.ssu.ac.kr/worker=true infra.dcn.ssu.ac.kr/hardware-type=%s %s --overwrite",
+		shQuote(nodeName), shQuote(hwLabel), kubeadm.HostGatewayReadyLabel,
 	)
 	if out, err := sshhelper.RunCtx(ctx, sshClientCP, labelCmd); err != nil {
 		return fmt.Errorf("kubectl label node %s: %w: %s", nodeName, err, strings.TrimSpace(out))
