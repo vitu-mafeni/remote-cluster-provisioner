@@ -27,11 +27,17 @@ type CredentialManager struct {
 	client client.Client
 	mu     sync.RWMutex
 	cache  map[credKey]*credEntry
-	// keyLocks holds one mutex per credential key so concurrent refreshes of the
-	// same secret are serialized (a reused TOTP code is rejected by AWS). Entries
+	// keyLocks holds one single-slot semaphore per credential key so concurrent
+	// refreshes of the same secret are serialized (a reused TOTP code is
+	// rejected by AWS). A channel rather than a mutex so a waiter can give up
+	// when its context ends instead of queueing behind a slow refresh. Entries
 	// are never deleted: removing one while another goroutine holds it would let
-	// a later refresh create a second mutex and run concurrently with the holder.
-	keyLocks map[credKey]*sync.Mutex
+	// a later refresh create a second slot and run concurrently with the holder.
+	keyLocks map[credKey]chan struct{}
+	// failures remembers the last failed refresh per key so callers fail fast
+	// during a backoff window instead of re-hitting STS (and re-generating TOTP
+	// codes) on every reconcile, and so the same error is logged only once.
+	failures map[credKey]*refreshFailure
 	interval time.Duration // how often the background loop scans for near-expiry entries
 	grace    time.Duration // refresh when this close to expiry
 	log      logr.Logger
@@ -48,18 +54,46 @@ func (e *credEntry) needsRefresh(grace time.Duration) bool {
 	return !e.expiry.IsZero() && time.Now().Add(grace).After(e.expiry)
 }
 
+// refreshFailure records a failed refresh for backoff and log de-duplication.
+type refreshFailure struct {
+	err             error
+	streak          int       // consecutive failures
+	retryAt         time.Time // callers get err back without retrying until then
+	resourceVersion string    // secret version that failed; an edit retries at once
+}
+
+const (
+	// refreshTimeout bounds one full refresh (secret read + STS calls with
+	// the SDK's own retries) so a slow or unreachable STS endpoint cannot
+	// hold a reconcile worker or the background loop.
+	refreshTimeout = 45 * time.Second
+	// failureBackoffMin/Max bound how long a failed refresh is reused before
+	// STS is tried again (doubling per consecutive failure).
+	failureBackoffMin = 30 * time.Second
+	failureBackoffMax = 10 * time.Minute
+)
+
+func failureBackoff(streak int) time.Duration {
+	d := failureBackoffMin
+	for i := 1; i < streak && d < failureBackoffMax; i++ {
+		d *= 2
+	}
+	return min(d, failureBackoffMax)
+}
+
 // unknownExpiryTTL is how long credentials that carry a session token but no
 // known expiry (e.g. a pre-obtained awsSessionToken) are cached. They must not
 // be cached forever: the token may expire at any time.
 const unknownExpiryTTL = 10 * time.Minute
 
-// keyLock returns the per-key refresh mutex.
-func (m *CredentialManager) keyLock(key credKey) *sync.Mutex {
+// keyLock returns the per-key refresh semaphore (send to acquire, receive to
+// release).
+func (m *CredentialManager) keyLock(key credKey) chan struct{} {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	l, ok := m.keyLocks[key]
 	if !ok {
-		l = &sync.Mutex{}
+		l = make(chan struct{}, 1)
 		m.keyLocks[key] = l
 	}
 	return l
@@ -71,7 +105,8 @@ func NewCredentialManager(c client.Client, log logr.Logger) *CredentialManager {
 	return &CredentialManager{
 		client:   c,
 		cache:    make(map[credKey]*credEntry),
-		keyLocks: make(map[credKey]*sync.Mutex),
+		keyLocks: make(map[credKey]chan struct{}),
+		failures: make(map[credKey]*refreshFailure),
 		interval: 2 * time.Minute,
 		grace:    mfaSessionGrace, // 5 minutes — same window as the MFA session grace
 		log:      log,
@@ -114,6 +149,11 @@ func (m *CredentialManager) Evict(namespace, name string) {
 			delete(m.cache, k)
 		}
 	}
+	for k := range m.failures {
+		if k.namespace == namespace && k.name == name {
+			delete(m.failures, k)
+		}
+	}
 }
 
 // Start implements controller-runtime's Runnable.  It runs the background
@@ -149,15 +189,28 @@ func (m *CredentialManager) NeedLeaderElection() bool { return true }
 //     If roleArn is absent: persist any new GetSessionToken session.
 //  5. Update the in-memory cache with the final credentials and expiry.
 //
+// The whole refresh is bounded by refreshTimeout. After a failure, callers get
+// the same error back without contacting STS until the backoff expires or the
+// secret is edited.
+//
 // Callers must not hold m.mu.
 func (m *CredentialManager) refresh(ctx context.Context, key credKey) (AWSCredentials, error) {
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
+
 	// Serialize refreshes per credential key: concurrent callers would otherwise
 	// each generate a TOTP code for the same 30 s window (AWS rejects a reused
 	// code) and race on the secret patch. Waiters re-check the cache once they
-	// hold the lock and reuse the winner's result.
+	// hold the lock and reuse the winner's result; a waiter whose ctx ends
+	// gives up instead of blocking its worker.
 	l := m.keyLock(key)
-	l.Lock()
-	defer l.Unlock()
+	select {
+	case l <- struct{}{}:
+	case <-ctx.Done():
+		return AWSCredentials{}, fmt.Errorf("waiting for in-flight AWS credential refresh of %s/%s: %w",
+			key.namespace, key.name, ctx.Err())
+	}
+	defer func() { <-l }()
 
 	m.mu.RLock()
 	entry, cached := m.cache[key]
@@ -171,9 +224,64 @@ func (m *CredentialManager) refresh(ctx context.Context, key credKey) (AWSCreden
 		Namespace: key.namespace,
 		Name:      key.name,
 	}, secret); err != nil {
-		return AWSCredentials{}, fmt.Errorf("fetching credential secret %s/%s: %w", key.namespace, key.name, err)
+		err = fmt.Errorf("fetching credential secret %s/%s: %w", key.namespace, key.name, err)
+		if !apierrors.IsNotFound(err) {
+			m.recordResult(key, "", err)
+		}
+		return AWSCredentials{}, err
 	}
 
+	m.mu.RLock()
+	f := m.failures[key]
+	m.mu.RUnlock()
+	if f != nil && time.Now().Before(f.retryAt) && f.resourceVersion == secret.ResourceVersion {
+		return AWSCredentials{}, f.err
+	}
+
+	creds, err := m.resolve(ctx, key, secret)
+	m.recordResult(key, secret.ResourceVersion, err)
+	return creds, err
+}
+
+// recordResult updates the failure memory and logs only transitions: the
+// first failure (or a changed error) at error level, repeats at V(1), and a
+// recovery once at info level.
+func (m *CredentialManager) recordResult(key credKey, resourceVersion string, err error) {
+	m.mu.Lock()
+	prev := m.failures[key]
+	if err == nil {
+		delete(m.failures, key)
+		m.mu.Unlock()
+		if prev != nil {
+			m.log.Info("AWS credential refresh recovered",
+				"secret", key.name, "namespace", key.namespace, "failedAttempts", prev.streak)
+		}
+		return
+	}
+	streak := 1
+	if prev != nil {
+		streak = prev.streak + 1
+	}
+	backoff := failureBackoff(streak)
+	m.failures[key] = &refreshFailure{
+		err:             err,
+		streak:          streak,
+		retryAt:         time.Now().Add(backoff),
+		resourceVersion: resourceVersion,
+	}
+	m.mu.Unlock()
+
+	kv := []any{"secret", key.name, "namespace", key.namespace,
+		"attempt", streak, "nextRetryIn", backoff.String()}
+	if prev == nil || prev.err.Error() != err.Error() {
+		m.log.Error(err, "AWS credential refresh failed", kv...)
+	} else {
+		m.log.V(1).Info("AWS credential refresh still failing", append(kv, "error", err.Error())...)
+	}
+}
+
+// resolve runs the credential pipeline for an already-fetched secret.
+func (m *CredentialManager) resolve(ctx context.Context, key credKey, secret *corev1.Secret) (AWSCredentials, error) {
 	roleArn := secretVal(secret, "roleArn")
 
 	// ── Fast path: reuse persisted role session from the secret ─────────────
@@ -290,18 +398,23 @@ func (m *CredentialManager) refreshExpiring(ctx context.Context) {
 	}
 	m.mu.RUnlock()
 
+	// Refresh keys in parallel so one slow or failing secret cannot delay the
+	// others; each refresh is bounded by refreshTimeout. Failures are logged
+	// (de-duplicated) by recordResult.
+	var wg sync.WaitGroup
 	for _, key := range toRefresh {
-		if _, err := m.refresh(ctx, key); err != nil {
-			m.log.Error(err, "background AWS credential refresh failed",
-				"secret", key.name, "namespace", key.namespace)
-			// If the secret was deleted, evict the stale entry so we stop
-			// retrying on every tick.
-			var apiErr *apierrors.StatusError
-			if errors.As(err, &apiErr) && apierrors.IsNotFound(apiErr) {
-				m.mu.Lock()
-				delete(m.cache, key)
-				m.mu.Unlock()
+		wg.Add(1)
+		go func(key credKey) {
+			defer wg.Done()
+			if _, err := m.refresh(ctx, key); err != nil {
+				// If the secret was deleted, evict the stale entry so we stop
+				// retrying on every tick.
+				var apiErr *apierrors.StatusError
+				if errors.As(err, &apiErr) && apierrors.IsNotFound(apiErr) {
+					m.Evict(key.namespace, key.name)
+				}
 			}
-		}
+		}(key)
 	}
+	wg.Wait()
 }

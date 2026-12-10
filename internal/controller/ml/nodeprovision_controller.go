@@ -1840,7 +1840,7 @@ func (r *NodeProvisionReconciler) getSSHClientByProvider(ctx context.Context, np
 		if err != nil {
 			return nil, err
 		}
-		return dialSSH(host, np.Spec.SSHPort, user, string(credBytes))
+		return dialSSH(ctx, host, np.Spec.SSHPort, user, string(credBytes))
 	}
 	return r.getSSHClientPostJoin(ctx, np)
 }
@@ -1864,7 +1864,7 @@ func (r *NodeProvisionReconciler) getSSHClientPostJoin(ctx context.Context, np *
 	if user == "" {
 		user = "ubuntu"
 	}
-	return dialSSH(host, np.Spec.SSHPort, user, string(credBytes))
+	return dialSSH(ctx, host, np.Spec.SSHPort, user, string(credBytes))
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -2641,7 +2641,7 @@ func (r *NodeProvisionReconciler) getSSHClient(ctx context.Context, np *mlv1alph
 	if user == "" {
 		user = "ubuntu"
 	}
-	return dialSSH(host, np.Spec.SSHPort, user, string(credBytes))
+	return dialSSH(ctx, host, np.Spec.SSHPort, user, string(credBytes))
 }
 
 // getVPNServerSSHClient creates an SSH client to the WireGuard VPN server.
@@ -2670,7 +2670,7 @@ func (r *NodeProvisionReconciler) getVPNServerSSHClient(ctx context.Context, net
 		username = "ubuntu"
 	}
 	port := parsePort(cfg.SSHPort, 22)
-	return dialSSH(cfg.PublicIP, port, username, string(credBytes))
+	return dialSSH(ctx, cfg.PublicIP, port, username, string(credBytes))
 }
 
 // updateNetConfigStatus records the newly allocated VPN IP and WireGuard peer.
@@ -2853,12 +2853,13 @@ func resolveSecretKey(secret *corev1.Secret, key string) ([]byte, error) {
 }
 
 // dialSSH auto-detects the auth method from the credential value.
-func dialSSH(host string, port int, user, credential string) (*ssh.Client, error) {
+// The attempt is abandoned as soon as ctx ends.
+func dialSSH(ctx context.Context, host string, port int, user, credential string) (*ssh.Client, error) {
 	port = effectiveSSHPort(port)
 	if strings.HasPrefix(strings.TrimSpace(credential), "-----BEGIN") {
-		return ssh.ConnectWithPrivateKey(host, port, user, credential)
+		return ssh.ConnectWithPrivateKeyCtx(ctx, host, port, user, credential)
 	}
-	return ssh.Connect(host, port, user, credential)
+	return ssh.ConnectCtx(ctx, host, port, user, credential)
 }
 
 // defaultSSHPort is used when spec.sshPort is unset. Cloud nodes (AWS, GCP)

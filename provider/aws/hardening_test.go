@@ -223,10 +223,10 @@ func TestCredentialManagerKeyLockIsPerKey(t *testing.T) {
 	a, b := credKey{"ns", "a", "r"}, credKey{"ns", "b", "r"}
 	sameKey := m.keyLock(a)
 	if sameKey != m.keyLock(a) {
-		t.Error("same key must share one mutex")
+		t.Error("same key must share one semaphore")
 	}
 	if sameKey == m.keyLock(b) {
-		t.Error("different keys must not share a mutex")
+		t.Error("different keys must not share a semaphore")
 	}
 	var wg sync.WaitGroup
 	count := 0
@@ -235,9 +235,9 @@ func TestCredentialManagerKeyLockIsPerKey(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			lock := m.keyLock(a)
-			lock.Lock()
+			lock <- struct{}{}
 			count++
-			lock.Unlock()
+			<-lock
 		}()
 	}
 	wg.Wait()

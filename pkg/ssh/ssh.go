@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -22,8 +23,10 @@ import (
 )
 
 const (
-	// dialTimeout bounds TCP connect plus the SSH handshake.
-	dialTimeout = 30 * time.Second
+	// dialTimeout bounds TCP connect plus the SSH handshake together, so an
+	// unreachable or unresponsive host fails fast instead of holding a
+	// reconcile worker.
+	dialTimeout = 20 * time.Second
 	// keepAliveInterval is how often a keepalive request is sent on an idle
 	// connection; keepAliveMaxFailures consecutive failures close it so that
 	// in-flight Run calls fail instead of hanging on a dead peer.
@@ -130,22 +133,37 @@ func knownHostKeyAlgorithms(cb cryptossh.HostKeyCallback, addr string) []string 
 	return algos
 }
 
-// dial connects with a bounded TCP connect + handshake time and starts the
-// keepalive loop.
-func dial(host string, port int, config *cryptossh.ClientConfig) (*Client, error) {
+// dial connects with one deadline covering TCP connect plus handshake (the
+// earlier of dialTimeout and ctx's deadline), aborts as soon as ctx is
+// cancelled, and starts the keepalive loop.
+func dial(ctx context.Context, host string, port int, config *cryptossh.ClientConfig) (*Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	if algos := knownHostKeyAlgorithms(config.HostKeyCallback, addr); len(algos) > 0 {
 		config.HostKeyAlgorithms = algos
 	}
-	nc, err := net.DialTimeout("tcp", addr, dialTimeout)
+	var d net.Dialer
+	nc, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	// Bound the handshake too (NewClientConn has no timeout of its own).
-	_ = nc.SetDeadline(time.Now().Add(dialTimeout))
+	// NewClientConn has no timeout or context of its own: bound it with the
+	// same deadline and close the socket if ctx is cancelled mid-handshake.
+	if dl, ok := ctx.Deadline(); ok {
+		_ = nc.SetDeadline(dl)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = nc.Close() })
 	sconn, chans, reqs, err := cryptossh.NewClientConn(nc, addr, config)
-	if err != nil {
+	if !stop() || err != nil {
 		_ = nc.Close()
+		if err == nil || ctx.Err() != nil {
+			return nil, fmt.Errorf("ssh handshake with %s: %w", addr, context.Cause(ctx))
+		}
 		return nil, err
 	}
 	_ = nc.SetDeadline(time.Time{})
@@ -196,9 +214,14 @@ func keepAlive(conn *cryptossh.Client) {
 	}
 }
 
+// Connect dials with password auth. See ConnectCtx.
 func Connect(host string, port int, user, password string) (*Client, error) {
-	log.Printf("Connecting to %s:%d with user %s", host, port, user)
+	return ConnectCtx(context.Background(), host, port, user, password)
+}
 
+// ConnectCtx dials with password auth; the attempt is abandoned when ctx ends
+// and never takes longer than dialTimeout.
+func ConnectCtx(ctx context.Context, host string, port int, user, password string) (*Client, error) {
 	config := &cryptossh.ClientConfig{
 		User: user,
 		Auth: []cryptossh.AuthMethod{
@@ -208,10 +231,17 @@ func Connect(host string, port int, user, password string) (*Client, error) {
 		Timeout:         dialTimeout,
 	}
 
-	return dial(host, port, config)
+	return dial(ctx, host, port, config)
 }
 
+// ConnectWithPrivateKey dials with public-key auth. See ConnectWithPrivateKeyCtx.
 func ConnectWithPrivateKey(host string, port int, user, privateKey string) (*Client, error) {
+	return ConnectWithPrivateKeyCtx(context.Background(), host, port, user, privateKey)
+}
+
+// ConnectWithPrivateKeyCtx dials with public-key auth; the attempt is
+// abandoned when ctx ends and never takes longer than dialTimeout.
+func ConnectWithPrivateKeyCtx(ctx context.Context, host string, port int, user, privateKey string) (*Client, error) {
 	// Normalize line endings and surrounding whitespace that can creep in
 	// when keys are stored in Kubernetes secrets or pasted into YAML files.
 	privateKey = strings.TrimSpace(privateKey)
@@ -223,8 +253,6 @@ func ConnectWithPrivateKey(host string, port int, user, privateKey string) (*Cli
 		return nil, fmt.Errorf("ssh: %w", err)
 	}
 
-	log.Printf("Connecting to %s:%d with user %s via private key", host, port, user)
-
 	config := &cryptossh.ClientConfig{
 		User: user,
 		Auth: []cryptossh.AuthMethod{
@@ -234,7 +262,7 @@ func ConnectWithPrivateKey(host string, port int, user, privateKey string) (*Cli
 		Timeout:         dialTimeout,
 	}
 
-	return dial(host, port, config)
+	return dial(ctx, host, port, config)
 }
 
 // parsePrivateKey attempts to parse a PEM-encoded private key using multiple

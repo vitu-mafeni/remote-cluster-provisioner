@@ -2487,9 +2487,9 @@ func (r *RemoteClusterReconciler) getSSHClient(ctx context.Context, cluster *inf
 	var err error
 	port := parsePort(cluster.Spec.Port, 22)
 	if strings.HasPrefix(strings.TrimSpace(credential), "-----BEGIN") {
-		sshClient, err = sshhelper.ConnectWithPrivateKey(host, port, cluster.Spec.User, credential)
+		sshClient, err = sshhelper.ConnectWithPrivateKeyCtx(ctx, host, port, cluster.Spec.User, credential)
 	} else {
-		sshClient, err = sshhelper.Connect(host, port, cluster.Spec.User, credential)
+		sshClient, err = sshhelper.ConnectCtx(ctx, host, port, cluster.Spec.User, credential)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("SSH connect to %s:%d: %w", host, port, err)
@@ -3063,9 +3063,9 @@ func (r *RemoteClusterReconciler) removeVPNPeer(ctx context.Context, cluster *in
 	var vpnClient *sshhelper.Client
 	var err error
 	if strings.HasPrefix(cred, "-----BEGIN") {
-		vpnClient, err = sshhelper.ConnectWithPrivateKey(vpnHost, vpnPort, vpnUser, cred)
+		vpnClient, err = sshhelper.ConnectWithPrivateKeyCtx(ctx, vpnHost, vpnPort, vpnUser, cred)
 	} else {
-		vpnClient, err = sshhelper.Connect(vpnHost, vpnPort, vpnUser, cred)
+		vpnClient, err = sshhelper.ConnectCtx(ctx, vpnHost, vpnPort, vpnUser, cred)
 	}
 	if err != nil {
 		return fmt.Errorf("SSH to VPN server %s:%d as %s: %w", vpnHost, vpnPort, vpnUser, err)
