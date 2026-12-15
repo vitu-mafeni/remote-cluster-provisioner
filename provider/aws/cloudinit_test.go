@@ -31,7 +31,11 @@ func TestRenderBootstrapScript_NoVPN(t *testing.T) {
 			t.Errorf("NoVPN script still contains %q", unwanted)
 		}
 	}
-	for _, wanted := range []string{"meta-data/local-ipv4", `--node-ip=${NODE_IP}`} {
+	for _, wanted := range []string{
+		"meta-data/local-ipv4",
+		`--node-ip=${NODE_IP}`,
+		"sudo ufw allow 30000:32767/tcp comment 'cnlab-provisioner'",
+	} {
 		if !strings.Contains(script, wanted) {
 			t.Errorf("NoVPN script missing %q", wanted)
 		}

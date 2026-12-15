@@ -119,11 +119,11 @@ func TestReconcile_PostReadyFailureDoesNotDemoteCluster(t *testing.T) {
 	}
 	// The base name AND the per-cluster fallback name of the first PackageVariant
 	// are both owned by other clusters: the Porch step cannot proceed.
-	const base = "remote-cluster-provisioner-variant"
+	base := "remote-cluster-provisioner-variant-" + cp.Spec.ClusterName
 	foreign := unstr("config.porch.kpt.dev/v1alpha1", "PackageVariant", packageVariantNamespace,
 		base, map[string]string{remoteClusterLabelKey: "other"})
 	foreign2 := unstr("config.porch.kpt.dev/v1alpha1", "PackageVariant", packageVariantNamespace,
-		perClusterPackageVariantName(base, "c1"), map[string]string{remoteClusterLabelKey: "another"})
+		perClusterPackageVariantName(base, cp.Spec.ClusterName), map[string]string{remoteClusterLabelKey: "another"})
 	r := newTestReconciler(t, cp, foreign, foreign2)
 
 	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cp)})

@@ -10,6 +10,10 @@ import (
 	sshhelper "dcn.ssu.ac.kr/infra/pkg/ssh"
 )
 
+// HostGatewayReadyLabel is applied to every node the provisioner adds
+// (control-plane, SSH-joined workers, and NodeProvision cloud/on-prem nodes).
+const HostGatewayReadyLabel = "storage.cnlab.ai/host-gateway-ready=true"
+
 // This file holds the PreserveExisting (spec.safety.mode) variants of the
 // provisioning phases. The standard phase lists are built unchanged and then
 // transformed here by phase name, so the phase indices (stored as resume

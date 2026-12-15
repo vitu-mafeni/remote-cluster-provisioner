@@ -347,7 +347,7 @@ func ProvisionInstance(
 		}
 	}
 
-	var exhaustedNow []string // zones that had no capacity during this call
+	exhaustedNow := make([]string, 0, len(cands)) // zones that had no capacity during this call
 	var lastErr error
 	capacityZones := 0 // of those, zones with a real capacity shortage (not "unsupported here")
 	usedZone := ""

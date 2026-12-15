@@ -146,7 +146,7 @@ func insecureDropInContent(host string) string {
 // rather than embedded in a script. File names and contents are shell-quoted /
 // quoted-heredoc.
 func InsecureRegistriesScript(hosts []string, sudo bool) string {
-	var valid []string
+	valid := make([]string, 0, len(hosts))
 	for _, h := range hosts {
 		if ValidateInsecureRegistry(h) != nil {
 			log.Printf("Skipping insecure-registry drop-in for %q: not a valid host[:port]", h)

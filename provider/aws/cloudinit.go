@@ -234,24 +234,25 @@ func encodeScript(script string) string {
 }
 
 type templateData struct {
-	WGConfigB64          string
-	VpnIP                string
-	NoVPN                bool
-	JoinCommand          string
-	JoinCommandB64       string
-	KubernetesVersion    string
-	KubernetesMinor      string
-	NodeName             string
-	SSHUsername          string
-	HasSSHUsername       bool
-	IsGPUNode            bool
-	KubeletNodeLabels    string
-	CRIOSocket           string
-	RuntimeCredentials   string // bash export block; Token value must never be logged
-	RuntimeInstallScript string // rendered by pkgruntime.InstallScript
-	NodeJoinedFunc       string // bash function node_already_joined (kubeadm.NodeAlreadyJoinedFunc)
-	CgroupV1JoinSnippet  string // defines CGROUP_V1_JOIN_ARGS (kubeadm.CgroupV1JoinSnippet)
-	LonghornPackages     string // space-separated apt packages Longhorn needs (kubeadm.LonghornPackagesArg)
+	WGConfigB64              string
+	VpnIP                    string
+	NoVPN                    bool
+	JoinCommand              string
+	JoinCommandB64           string
+	KubernetesVersion        string
+	KubernetesMinor          string
+	NodeName                 string
+	SSHUsername              string
+	HasSSHUsername           bool
+	IsGPUNode                bool
+	KubeletNodeLabels        string
+	CRIOSocket               string
+	RuntimeCredentials       string // bash export block; Token value must never be logged
+	RuntimeInstallScript     string // rendered by pkgruntime.InstallScript
+	NodeJoinedFunc           string // bash function node_already_joined (kubeadm.NodeAlreadyJoinedFunc)
+	WorkspaceSSHFirewallStep string
+	CgroupV1JoinSnippet      string // defines CGROUP_V1_JOIN_ARGS (kubeadm.CgroupV1JoinSnippet)
+	LonghornPackages         string // space-separated apt packages Longhorn needs (kubeadm.LonghornPackagesArg)
 	// CheckpointStorageSnippet mounts the control plane's shared checkpoint NFS
 	// directory (kubeadm.CheckpointStorageMountSnippet); empty when the join
 	// command has no usable control-plane host.
@@ -265,8 +266,12 @@ type templateData struct {
 }
 
 func kubeletNodeLabels(p CloudInitParams) string {
+	// Every cloud node (AWS and GCP share this script) registers already
+	// carrying the storage host-gateway readiness label; the NodeProvision
+	// controller also stamps it authoritatively after the join.
+	const hostGatewayReady = "storage.cnlab.ai/host-gateway-ready=true"
 	if !p.IsGPUNode {
-		return ""
+		return hostGatewayReady
 	}
 	// These are the same GPU identity labels applied authoritatively by the
 	// kubeadm control-plane reconciler after the worker joins. Setting them at
@@ -277,7 +282,7 @@ func kubeletNodeLabels(p CloudInitParams) string {
 	if provider == "" {
 		provider = "AWS"
 	}
-	return "hardware-type=gpu,gpu=on,ml.dcn.ssu.ac.kr/provider=" + provider
+	return "hardware-type=gpu,gpu=on,ml.dcn.ssu.ac.kr/provider=" + provider + "," + hostGatewayReady
 }
 
 // nodeIPScript returns the NoVPN node-IP lookup: the caller's, else the EC2 one.
@@ -342,6 +347,7 @@ func renderBootstrapScript(p CloudInitParams) (string, error) {
 		RuntimeCredentials:       runtimeCreds,
 		RuntimeInstallScript:     pkgruntime.InstallScript(runtimeCfg),
 		NodeJoinedFunc:           kubeadm.NodeAlreadyJoinedFunc,
+		WorkspaceSSHFirewallStep: kubeadm.WorkspaceSSHNodePortFirewallStep(),
 		CgroupV1JoinSnippet:      kubeadm.CgroupV1JoinSnippet(p.KubernetesVersion, ""),
 		LonghornPackages:         kubeadm.LonghornPackagesArg(),
 		TimeSyncSnippet:          kubeadm.WorkerTimeSyncSnippet(p.JoinCommand, ""),
@@ -892,6 +898,8 @@ else
   done
 fi
 # END kubeadm join
+
+{{.WorkspaceSSHFirewallStep}}
 
 # kubeadm should have created kubelet configuration. Do not blindly restart it
 # until CRI-O is healthy; the systemd dependency also enforces the relationship.

@@ -1002,7 +1002,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 	// All provisioning commands require sudo in a non-interactive SSH session
 	// (no TTY), so the node must have NOPASSWD configured for the SSH user.
 	if out, err := ssh.Run(sshClient, "sudo -n true"); err != nil {
-		sshClient.Conn.Close()
+		_ = sshClient.Conn.Close()
 		return r.failNodeProvision(ctx, np, fmt.Sprintf(
 			"passwordless sudo check failed — configure NOPASSWD for the SSH user on this node "+
 				"(e.g. echo '<user> ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/nopasswd): %v\nOutput: %s",
@@ -1012,7 +1012,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 
 	netConfig, err := r.requireNetConfig(ctx, np)
 	if err != nil {
-		sshClient.Conn.Close()
+		_ = sshClient.Conn.Close()
 		log.Info("No NodeProvisionNetConfig ready yet; requeueing")
 		return ctrl.Result{RequeueAfter: requeueShort}, nil
 	}
@@ -1023,7 +1023,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 		r.setPhaseStatus(np, mlv1alpha1.NodeProvisionPhaseConfiguringVPN, "Configuring WireGuard VPN", 15)
 		if err := r.Status().Update(ctx, np); err != nil {
 			if ferr := r.Get(ctx, types.NamespacedName{Name: np.Name, Namespace: np.Namespace}, np); ferr != nil {
-				sshClient.Conn.Close()
+				_ = sshClient.Conn.Close()
 				return r.failNodeProvision(ctx, np, fmt.Sprintf("re-fetching NodeProvision after status conflict: %v", ferr))
 			}
 		}
@@ -1033,7 +1033,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 	if !np.Spec.DisableVPN {
 		vpnServerClient, err = r.getVPNServerSSHClient(ctx, netConfig)
 		if err != nil {
-			sshClient.Conn.Close()
+			_ = sshClient.Conn.Close()
 			return r.failNodeProvision(ctx, np, fmt.Sprintf("connecting to VPN server: %v", err))
 		}
 	}
@@ -1047,7 +1047,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 	r.setPhaseStatus(np, mlv1alpha1.NodeProvisionPhaseBootstrapping, "Installing packages and joining cluster (background)", 25)
 	if err := r.Status().Update(ctx, np); err != nil {
 		if ferr := r.Get(ctx, types.NamespacedName{Name: np.Name, Namespace: np.Namespace}, np); ferr != nil {
-			sshClient.Conn.Close() //nolint:errcheck
+			_ = sshClient.Conn.Close()
 			closeVPNClient()
 			// Unlike the Validating/ConfiguringVPN cases above, ConfiguringVPN was
 			// already successfully persisted at this point (the Status().Update
@@ -1065,7 +1065,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 	// within the reconcile context (which has a proper timeout and client).
 	runtimeCfg, err := r.resolveCnlabRuntimeConfig(ctx, netConfig.Spec.SoftwareConfig, netConfig.Namespace)
 	if err != nil {
-		sshClient.Conn.Close() //nolint:errcheck
+		_ = sshClient.Conn.Close()
 		closeVPNClient()
 		return r.failNodeProvision(ctx, np, fmt.Sprintf("resolving cnlab-runtime config: %v", err))
 	}
@@ -1091,7 +1091,7 @@ func (r *NodeProvisionReconciler) reconcileOnPremProvisioning(
 	reportStep := func(step string) { r.onPremProgress.Store(key, step) }
 
 	go func() {
-		defer sshClient.Conn.Close()
+		defer func() { _ = sshClient.Conn.Close() }()
 		defer closeVPNClient()
 		defer cancel()
 		// Do NOT delete from onPremJobs here. The map entry must remain
@@ -1377,6 +1377,8 @@ func (r *NodeProvisionReconciler) reconcileJoining(ctx context.Context, np *mlv1
 		// during cluster init) to schedule image pre-pull pods on the right nodes.
 		// Mirrors the labeling done by RemoteCluster reconcileWorker for SSH-joined nodes.
 		found.Labels["infra.dcn.ssu.ac.kr/worker"] = "true"
+		// Storage host-gateway readiness — required on every provisioned node.
+		found.Labels["storage.cnlab.ai/host-gateway-ready"] = "true"
 		hwType := "cpu"
 		if gpu {
 			hwType = "gpu"
@@ -1439,7 +1441,7 @@ func (r *NodeProvisionReconciler) reconcileJoining(ctx context.Context, np *mlv1
 					log.Error(cmdErr, "GPU CDI configuration step failed (continuing)", "output", out)
 				}
 			}
-			sshClient.Conn.Close()
+			_ = sshClient.Conn.Close()
 			log.Info("GPU CDI configured on node", "node", found.Name)
 		}
 	}
@@ -1838,7 +1840,7 @@ func (r *NodeProvisionReconciler) getSSHClientByProvider(ctx context.Context, np
 		if err != nil {
 			return nil, err
 		}
-		return dialSSH(host, np.Spec.SSHPort, user, string(credBytes))
+		return dialSSH(ctx, host, np.Spec.SSHPort, user, string(credBytes))
 	}
 	return r.getSSHClientPostJoin(ctx, np)
 }
@@ -1862,7 +1864,7 @@ func (r *NodeProvisionReconciler) getSSHClientPostJoin(ctx context.Context, np *
 	if user == "" {
 		user = "ubuntu"
 	}
-	return dialSSH(host, np.Spec.SSHPort, user, string(credBytes))
+	return dialSSH(ctx, host, np.Spec.SSHPort, user, string(credBytes))
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -2219,7 +2221,7 @@ func (r *NodeProvisionReconciler) resetOnPremNodeViaSSH(ctx context.Context, np 
 			"err", err)
 		return false
 	}
-	defer sshClient.Conn.Close()
+	defer func() { _ = sshClient.Conn.Close() }()
 
 	if out, err := ssh.Run(sshClient, buildNodeResetScript(!wireGuardProvisioned(np))); err != nil {
 		log.Error(err, "on-prem node reset script reported errors (continuing)", "output", redactSecrets(out))
@@ -2639,7 +2641,7 @@ func (r *NodeProvisionReconciler) getSSHClient(ctx context.Context, np *mlv1alph
 	if user == "" {
 		user = "ubuntu"
 	}
-	return dialSSH(host, np.Spec.SSHPort, user, string(credBytes))
+	return dialSSH(ctx, host, np.Spec.SSHPort, user, string(credBytes))
 }
 
 // getVPNServerSSHClient creates an SSH client to the WireGuard VPN server.
@@ -2668,7 +2670,7 @@ func (r *NodeProvisionReconciler) getVPNServerSSHClient(ctx context.Context, net
 		username = "ubuntu"
 	}
 	port := parsePort(cfg.SSHPort, 22)
-	return dialSSH(cfg.PublicIP, port, username, string(credBytes))
+	return dialSSH(ctx, cfg.PublicIP, port, username, string(credBytes))
 }
 
 // updateNetConfigStatus records the newly allocated VPN IP and WireGuard peer.
@@ -2851,12 +2853,13 @@ func resolveSecretKey(secret *corev1.Secret, key string) ([]byte, error) {
 }
 
 // dialSSH auto-detects the auth method from the credential value.
-func dialSSH(host string, port int, user, credential string) (*ssh.Client, error) {
+// The attempt is abandoned as soon as ctx ends.
+func dialSSH(ctx context.Context, host string, port int, user, credential string) (*ssh.Client, error) {
 	port = effectiveSSHPort(port)
 	if strings.HasPrefix(strings.TrimSpace(credential), "-----BEGIN") {
-		return ssh.ConnectWithPrivateKey(host, port, user, credential)
+		return ssh.ConnectWithPrivateKeyCtx(ctx, host, port, user, credential)
 	}
-	return ssh.Connect(host, port, user, credential)
+	return ssh.ConnectCtx(ctx, host, port, user, credential)
 }
 
 // defaultSSHPort is used when spec.sshPort is unset. Cloud nodes (AWS, GCP)
@@ -2958,7 +2961,7 @@ func (r *NodeProvisionReconciler) syncRuntimeCredentials(ctx context.Context, np
 		log.Error(err, "opening SSH connection for credential sync (will retry)")
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
-	defer sshClient.Conn.Close() //nolint:errcheck
+	defer func() { _ = sshClient.Conn.Close() }()
 
 	// The token goes through a private (0600) temp file and into oras via stdin so
 	// it never appears as a command-line argument of oras. Every interpolated

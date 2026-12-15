@@ -49,6 +49,31 @@ if in_ledger "fstab /shared-pvc/checkpoint-storage"; then
   sudo sed -i '\|[[:space:]]/shared-pvc/checkpoint-storage[[:space:]]|d' /etc/fstab
 fi
 
+# Nginx HTTPS edge proxy: only the config file and self-signed pair the provisioner wrote.
+# The host's own Nginx sites and certificates are left alone; Nginx is reloaded, never
+# restarted, and only when the remaining config is valid. (If the provisioner installed
+# Nginx, the package purge below removes it.)
+NGX_CONF=/etc/nginx/conf.d/remote-cluster-provisioner.conf
+NGX_CERT_MARKER=/etc/nginx/tls/.remote-cluster-provisioner-selfsigned
+if [ -f "$NGX_CONF" ] && sudo grep -Fxq '# Managed by remote-cluster-provisioner.' "$NGX_CONF"; then
+  sudo rm -f "$NGX_CONF"
+  if [ -f "$NGX_CERT_MARKER" ]; then
+    fp=$(sudo openssl x509 -in /etc/nginx/tls/platform.crt -noout -fingerprint -sha256 2>/dev/null || true)
+    if [ -n "$fp" ] && [ "${fp#*=}" = "$(sudo cat "$NGX_CERT_MARKER")" ]; then
+      sudo rm -f /etc/nginx/tls/platform.crt /etc/nginx/tls/platform.key
+    fi
+    sudo rm -f "$NGX_CERT_MARKER"
+  fi
+  if in_ledger "nginx-tls-dir"; then sudo rmdir /etc/nginx/tls 2>/dev/null || true; fi
+  if systemctl is-active --quiet nginx; then
+    if sudo nginx -t >/dev/null 2>&1; then
+      sudo systemctl reload nginx || true
+    else
+      echo "SAFETY: the host's Nginx config is invalid after removing $NGX_CONF; Nginx was not reloaded" >&2
+    fi
+  fi
+fi
+
 # Files: only paths the provisioner may have created, and only if ledgered.
 grep '^file ' "$L" | sed 's/^file //' | sort -u | while IFS= read -r f; do
   case "$f" in
@@ -85,7 +110,20 @@ if [ -n "$pkgs" ]; then
   fi
 fi
 
-sudo rm -rf "$CNLAB_DIR"
+# CRI-O/CRIU files of other packages that the runtime diverted: give them back now that the runtime is gone.
+if [ -s "$CNLAB_DIR/diverts" ] && ! dpkg -s cnlab-runtime >/dev/null 2>&1; then
+  sort -u "$CNLAB_DIR/diverts" | while IFS= read -r d; do
+    sudo dpkg-divert --package cnlab-runtime --rename --remove "$d" || echo "SAFETY: could not undo the diversion of $d" >&2
+  done
+fi
+
+# The backup of what the runtime replaced is kept: it is the way back.
+sudo find "$CNLAB_DIR" -mindepth 1 -maxdepth 1 ! -name backup -exec rm -rf {} + 2>/dev/null || true
+if [ -d "$CNLAB_DIR/backup" ] && [ -n "$(find "$CNLAB_DIR/backup" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)" ]; then
+  echo "SAFETY: the backup of the host's original runtime files is kept in $CNLAB_DIR/backup"
+else
+  sudo rm -rf "$CNLAB_DIR"
+fi
 echo "node reset complete (PreserveExisting: only what the provisioner added was removed)"
 `
 

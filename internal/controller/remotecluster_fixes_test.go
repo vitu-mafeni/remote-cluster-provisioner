@@ -129,7 +129,7 @@ func TestFinalizeWorkerJoin_FailsOnceThenRetryLabelsNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cpClient.Conn.Close()
+	defer func() { _ = cpClient.Conn.Close() }()
 
 	// Attempt 1: the worker becomes Ready, then the used-IP update fails.
 	cur := getRC(t, r, "w")
@@ -187,19 +187,19 @@ func TestFinalizeWorkerJoin_LabelFailureKeepsMarkerAndResolvesNameViaControlPlan
 	w := withDeadSSH(t, novpnNode("w", "worker"))
 	w.Status.Phase = phaseReady
 	w.Annotations[annotationWorkerJoined] = "true"
-	w.Annotations[annotationWorkerFinalizePending] = "none"
+	w.Annotations[annotationWorkerFinalizePending] = workerFinalizeComplete
 	r := newTestReconciler(t, sshSecretObj(), cp, w)
 	ctx := context.Background()
 	cpClient, err := r.getSSHClient(ctx, cp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cpClient.Conn.Close()
+	defer func() { _ = cpClient.Conn.Close() }()
 
 	if err := r.finalizeWorkerJoin(ctx, getRC(t, r, "w"), cp, cpClient); err == nil {
 		t.Fatal("a failed label must fail the finalization")
 	}
-	if getRC(t, r, "w").Annotations[annotationWorkerFinalizePending] != "none" {
+	if getRC(t, r, "w").Annotations[annotationWorkerFinalizePending] != workerFinalizeComplete {
 		t.Fatal("marker must survive a labelling failure")
 	}
 	failLabel.Store(false)
@@ -218,13 +218,13 @@ func TestFinalizeWorkerJoin_UnresolvableNodeNameIsAnError(t *testing.T) {
 	cpSrv := startFakeSSH(t, okHandler) // empty node table
 	cp := readyCP(cpSrv)
 	w := withDeadSSH(t, novpnNode("w", "worker"))
-	w.Annotations[annotationWorkerFinalizePending] = "none"
+	w.Annotations[annotationWorkerFinalizePending] = workerFinalizeComplete
 	r := newTestReconciler(t, sshSecretObj(), cp, w)
 	cpClient, err := r.getSSHClient(context.Background(), cp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cpClient.Conn.Close()
+	defer func() { _ = cpClient.Conn.Close() }()
 	err = r.finalizeWorkerJoin(context.Background(), getRC(t, r, "w"), cp, cpClient)
 	if err == nil || !strings.Contains(err.Error(), "node name") {
 		t.Fatalf("want a node-name error, got %v", err)
@@ -302,7 +302,7 @@ func TestReconcile_JoinedWorkerWaitsForReadyControlPlane(t *testing.T) {
 	w := novpnNode("w", "worker")
 	w.Status.Phase = phaseFailed
 	w.Annotations[annotationWorkerJoined] = "true"
-	w.Annotations[annotationWorkerFinalizePending] = "none"
+	w.Annotations[annotationWorkerFinalizePending] = workerFinalizeComplete
 	r := newTestReconciler(t, cp, w)
 	res, err := r.Reconcile(context.Background(), reqFor(w))
 	if err != nil || res.RequeueAfter <= 0 {
@@ -338,7 +338,7 @@ func TestHandleCreateUpdateNodeProvisionConfig_UsesRecordedModeNotSpec(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cpClient.Conn.Close()
+	defer func() { _ = cpClient.Conn.Close() }()
 
 	if _, err := r.handleCreateUpdateNodeProvisionConfig(ctx, cp, cp, cpClient, cp.Spec.VPNConfig.IP, "create"); err != nil {
 		t.Fatal(err)
@@ -370,7 +370,7 @@ func TestHandleCreateUpdateNodeProvisionConfig_UpdateRecordsVPNWorkerIPDespiteFl
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cpClient.Conn.Close()
+	defer func() { _ = cpClient.Conn.Close() }()
 
 	if _, err := r.handleCreateUpdateNodeProvisionConfig(context.Background(), w, cp, cpClient, "10.8.0.7", "update"); err != nil {
 		t.Fatal(err)
@@ -559,7 +559,7 @@ func TestReconcileWorker_JoinFailureBeforeAnyPhaseReleasesVPNMode(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer workerClient.Conn.Close()
+	defer func() { _ = workerClient.Conn.Close() }()
 
 	if _, err := r.reconcileWorker(ctx, getRC(t, r, "w"), workerClient); err != nil {
 		t.Fatal(err)

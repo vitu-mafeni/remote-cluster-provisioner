@@ -34,6 +34,11 @@ type RemoteClusterSpec struct {
 	// +optional
 	ClusterName string `json:"clusterName"` // this has to be unique for each cluster, and will be used as the cluster name when provisioning, and also will be used as the parent cluster
 	Host        string `json:"host"`
+	// UserFacingIP is the IPv4 address exposed to users by an external HTTPS
+	// reverse proxy. It does not change the node address used for provisioning.
+	// +optional
+	// +kubebuilder:validation:Format=ipv4
+	UserFacingIP string `json:"userFacingIP,omitempty"`
 	// LocalPrimaryIP string    `json:"localPrimaryIP,omitempty"` // the primary IP of the local node that is used to connect to the remote cluster, this is used for VPN connection
 	VPNConfig VPNConfig `json:"vpnConfig,omitempty"`
 	Port      string    `json:"port"`
@@ -128,11 +133,10 @@ type SafetyConfig struct {
 	SkipPackageVariants []string `json:"skipPackageVariants,omitempty"`
 
 	// RuntimeExcludePaths lists files of the cnlab-runtime package that must NOT be installed
-	// because the host already has them. PreserveExisting never overwrites a file, so a runtime
-	// package that ships /usr/bin/runc is refused on a host where Docker's containerd.io owns it;
-	// listing /usr/bin/runc here installs the package without that file and CRI-O then uses the
-	// host's runc. The preflight blocks with runtime-runc-collision until it is listed (or the
-	// host's runc is gone).
+	// because the host already has them. /usr/bin/runc cannot be excluded: the runtime's runc is always
+	// installed privately at /opt/cnlab/bin/runc (CRI-O uses it) and a host runc is never touched. CRI-O
+	// and CRIU are the runtime's own whatever the host has: existing CRI-O, containers, CNI and CRIU
+	// configuration and runtimes are backed up first under /var/lib/cnlab-provisioner/backup.
 	// +optional
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:items:Pattern=`^/[A-Za-z0-9._@:+/-]{1,200}$`

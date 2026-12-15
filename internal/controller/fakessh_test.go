@@ -92,7 +92,7 @@ func (f *fakeSSH) serve(nc net.Conn, cfg *cryptossh.ServerConfig) {
 		_ = nc.Close()
 		return
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	go cryptossh.DiscardRequests(reqs)
 	for nch := range chans {
 		if nch.ChannelType() != "session" {
@@ -108,7 +108,7 @@ func (f *fakeSSH) serve(nc net.Conn, cfg *cryptossh.ServerConfig) {
 }
 
 func (f *fakeSSH) session(ch cryptossh.Channel, reqs <-chan *cryptossh.Request) {
-	defer ch.Close()
+	defer func() { _ = ch.Close() }()
 	for req := range reqs {
 		if req.Type != "exec" {
 			_ = req.Reply(false, nil)

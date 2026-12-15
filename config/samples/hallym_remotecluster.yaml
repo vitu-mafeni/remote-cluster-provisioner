@@ -68,10 +68,8 @@ spec:
       - "GPU-00000000-0000-0000-0000-000000000002"
       - "GPU-00000000-0000-0000-0000-000000000003"
 
-    # Docker's containerd.io owns /usr/bin/runc; the cnlab-runtime package ships its own and is never
-    # allowed to overwrite it. CRI-O then uses the host's runc. Without this the preflight blocks with
-    # runtime-runc-collision.
-    runtimeExcludePaths: ["/usr/bin/runc"]
+    # Docker's containerd.io owns /usr/bin/runc. It is never overwritten: the runtime's own runc is
+    # installed at /opt/cnlab/bin/runc and CRI-O uses it. Existing CRI-O/CNI/CRIU files are backed up first.
 
     # The host runs ufw with default-deny incoming and routed. Without this the pods cannot reach the API
     # server (Flux, node feature discovery and the GPU Operator crash-loop); the preflight warns with

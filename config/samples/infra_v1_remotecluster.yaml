@@ -11,6 +11,8 @@ spec:
   # infra_v1_remoteclustercopy-new.yaml for a fully annotated example.
   clusterName: "remotecluster-sample" # unique per cluster
   host: "192.168.3.234"               # IP bound to a local interface on the node
+  # Optional public-facing address used by the external HTTPS reverse proxy.
+  # userFacingIP: "192.0.2.10"
   port: "22"
   user: "ubuntu"
   disableVPN: true

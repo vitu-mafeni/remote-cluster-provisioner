@@ -735,48 +735,33 @@ func TestOverlapIsReportedOncePerRange(t *testing.T) {
 	}
 }
 
-func TestEvaluateRuntimeRuncCollision(t *testing.T) {
-	f := hallym()
-	f["KUBECTL_K3S"] = "no"
-	f["RUNC_PRESENT"] = "yes"
-	f["RUNC_OWNER"] = "containerd.io"
-
-	p := hallymParams(gpu2)
-	fs := Evaluate(f, p)
-	if !hasCode(fs, SeverityBlock, "runtime-runc-collision") || !strings.Contains(allMessages(fs), "containerd.io") || !strings.Contains(allMessages(fs), "runtimeExcludePaths") {
-		t.Fatalf("a runc owned by another package must block and name the remedy: %v", fs)
-	}
-	// The remedy is the exclusion, not an acknowledgement.
-	p.Acknowledged["runtime-runc-collision"] = true
-	if !hasCode(fs, SeverityBlock, "runtime-runc-collision") || len(Blocking(fs, p)) != 1 {
-		t.Error("runtime-runc-collision must not be acknowledgeable")
-	}
-	c := clusterWith(&infrav1.SafetyConfig{Mode: ModePreserveExisting, GPUAllowList: []string{gpu2}, RuntimeExcludePaths: []string{"/usr/bin/runc"}}, "gpu", true)
-	pe, err := ParamsFor(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hasCode(Evaluate(f, pe), SeverityBlock, "runtime-runc-collision") {
-		t.Error("excluding /usr/bin/runc must clear the finding")
-	}
-	for _, ok := range []map[string]string{
-		{"RUNC_PRESENT": "no"},
-		{"RUNC_PRESENT": "yes", "RUNC_OWNER": "cnlab-runtime"},
-		{"RUNC_PRESENT": "yes", "RUNC_OWNER": "containerd.io", "LEDGER": "yes"},
+func TestEvaluateRuntimeRuncRelocated(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags map[string]string
+		want  []string
+	}{
+		{"owned by Docker", map[string]string{"RUNC_PRESENT": "yes", "RUNC_OWNER": "containerd.io"}, []string{"containerd.io", "/opt/cnlab/bin/runc"}},
+		{"owned by nobody", map[string]string{"RUNC_PRESENT": "yes", "RUNC_OWNER": ""}, []string{"no package"}},
+		{"absent", map[string]string{"RUNC_PRESENT": "no"}, []string{"no /usr/bin/runc", "/opt/cnlab/bin/runc"}},
 	} {
-		g := hallym()
-		g["KUBECTL_K3S"] = "no"
-		for k, v := range ok {
-			g[k] = v
+		f := hallym()
+		f["KUBECTL_K3S"] = "no"
+		for k, v := range tc.flags {
+			f[k] = v
 		}
-		if hasCode(Evaluate(g, hallymParams(gpu2)), SeverityBlock, "runtime-runc-collision") {
-			t.Errorf("must not block for %v", ok)
+		fs := Evaluate(f, hallymParams(gpu2))
+		if hasCode(fs, SeverityBlock, "runtime-runc-collision") {
+			t.Errorf("%s: the runc never blocks: %v", tc.name, fs)
 		}
-	}
-	// A runc nobody owns is just as much a collision.
-	f["RUNC_OWNER"] = ""
-	if !strings.Contains(allMessages(Evaluate(f, hallymParams(gpu2))), "no package") {
-		t.Error("an unowned runc must be reported as such")
+		if !hasCode(fs, SeverityInfo, "runtime-runc-relocated") {
+			t.Errorf("%s: the private runc must always be reported: %v", tc.name, fs)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(allMessages(fs), w) {
+				t.Errorf("%s: message lacks %q: %v", tc.name, w, allMessages(fs))
+			}
+		}
 	}
 }
 

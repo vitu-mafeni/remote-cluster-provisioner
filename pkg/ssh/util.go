@@ -23,7 +23,8 @@ func ShellQuote(s string) string {
 // secretKeyWords are the (lower-case) words that mark a credential. They are
 // matched case-insensitively. "pwd" is deliberately absent: it is a very common
 // non-secret (working directory) key.
-const secretKeyWords = `password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|preshared[_-]?key|credentials?`
+const secretKeyWords = `password|passwd|passphrase|secret|token|` +
+	`api[_-]?key|access[_-]?key|private[_-]?key|preshared[_-]?key|credentials?`
 
 // secretValue matches one value: a double-quoted string (with escapes), a
 // single-quoted string, or a run of non-space characters. Quoted values may

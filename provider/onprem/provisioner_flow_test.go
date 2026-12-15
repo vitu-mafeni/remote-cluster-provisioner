@@ -26,6 +26,7 @@ func flowFake(t *testing.T, conf string, extraEnv ...string) *vpnFake {
 [ "$1" = "-n" ] && shift
 case "$1" in
   grep|timeout|kubectl|env|wg) exec "$@" ;;
+  tee) echo "sudo $*" >> "$FAKE_LOG/sudo.calls"; exec cat >/dev/null ;;
   *) echo "sudo $*" >> "$FAKE_LOG/sudo.calls"; exit 0 ;;
 esac
 `)

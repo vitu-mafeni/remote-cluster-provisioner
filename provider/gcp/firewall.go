@@ -103,9 +103,12 @@ func sortedCopy(in []string) []string {
 }
 
 func allowedKey(a []*computepb.Allowed) []string {
-	var out []string
-	for _, x := range a {
-		out = append(out, strings.ToLower(x.GetIPProtocol())+":"+strings.Join(sortedCopy(x.GetPorts()), ","))
+	if len(a) == 0 {
+		return nil
+	}
+	out := make([]string, len(a))
+	for i, x := range a {
+		out[i] = strings.ToLower(x.GetIPProtocol()) + ":" + strings.Join(sortedCopy(x.GetPorts()), ",")
 	}
 	sort.Strings(out)
 	return out

@@ -78,7 +78,7 @@ func regionZones(ctx context.Context, c computeAPI, project, named string, upOnl
 	if err != nil {
 		return nil, apiErrorf(err, "listing zones of region %s", region)
 	}
-	var out []string
+	var out []string //nolint:prealloc // Only eligible zones are collected.
 	for _, z := range zones {
 		if z.GetName() == named || (upOnly && z.GetStatus() != "UP" && z.GetStatus() != "") {
 			continue

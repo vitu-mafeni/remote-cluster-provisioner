@@ -304,6 +304,8 @@ metadata:
 spec:
   clusterName: ml-cluster        # shared across every node in this logical cluster
   host: 192.168.3.234
+  # Optional IP advertised by an external HTTPS reverse proxy:
+  # userFacingIP: 203.0.113.10
   port: "22"
   user: ubuntu
   nodeInfo:
@@ -351,6 +353,76 @@ Key fields to get right:
   password.
 - **`vpnConfig.ip`** — once set, the controller talks to the node over its VPN IP instead of
   `spec.host`, which keeps working even after the node moves onto a different network path.
+- **`userFacingIP`** (optional) — IPv4 address users enter to reach the platform over HTTPS.
+  Set it on the control-plane `RemoteCluster`. When set, kubeadm installs and configures Nginx
+  on the control-plane host, and the GitOps package receives it as `SITE_IP` (and `spec.host`
+  as `NODE_IP`); browser-facing platform URLs use the HTTPS proxy origins.
+  `platformVariables` can override the computed setter values. This does not change `spec.host`,
+  SSH, kubelet/API-server addresses, or the NFS server address. Nginx proxies to the resolved
+  control-plane node IP, which can differ from `userFacingIP`. HTTPS is fully automated (see
+  **Platform TLS** below). An organization-issued certificate can be put at
+  `/etc/nginx/tls/platform.crt` and `/etc/nginx/tls/platform.key` instead; it must include the
+  configured IP as an IP SAN and is never replaced. Changing or clearing `userFacingIP` on a Ready
+  cluster updates or removes the provisioner-managed proxy config. This host modification is not
+  supported with `spec.safety.mode: PreserveExisting`.
+
+  **Platform TLS** (control-plane host, `/etc/nginx/tls`; everything is derived from
+  `userFacingIP`, nothing is set by hand):
+  - **Publicly trusted certificate (public `userFacingIP`)** — the provisioner gets a
+    [Let's Encrypt IP-address certificate](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability)
+    (`shortlived` profile, about 6.7 days) with [lego](https://github.com/go-acme/lego) `v4.35.2`,
+    downloaded once onto the host and checked against its published SHA-256. Browsers trust it with
+    no import. Let's Encrypt checks `http://<userFacingIP>/.well-known/acme-challenge/` (port 80
+    must be reachable from the internet); the provisioner accepts the Let's Encrypt terms on your
+    behalf and registers no e-mail. A new certificate is requested when less than 3 days are left.
+    A failed attempt is retried after 6 hours, after three failures once a day; meanwhile the
+    platform-CA certificate below is served, so the site never goes without HTTPS.
+    Private, CGNAT and documentation ranges are never tried. Annotate the control-plane
+    `RemoteCluster` with `infra.dcn.ssu.ac.kr/public-tls: disabled` to use the platform CA only, or
+    `staging` to test against Let's Encrypt staging (not trusted by browsers).
+  - **Platform CA** — `platform-ca.crt` / `platform-ca.key` (0600), valid 10 years, created by the
+    provisioner when none exists, limited by X.509 name constraints to `userFacingIP` (a leaked key
+    could sign for nothing else). Always created: it signs the fallback certificate, and it is what
+    pods and nodes trust (below). It is replaced only when `userFacingIP` changes or, about nine
+    years in, when it would not outlive a new server certificate. For a **private** `userFacingIP`
+    no public CA can issue a certificate, so browsers need this CA once: it is published at
+    `http://<userFacingIP>/platform-ca.crt` for download (or push it with your device management).
+  - **Fallback server certificate** — `platform.crt` / `platform.key`, signed by the platform CA,
+    valid one year, renewed 30 days before expiry: new key, verified against the CA, previous pair
+    kept as `.prev`, `nginx -t`, then reload (the previous pair is restored if Nginx rejects the
+    new one). Clusters created before this existed (self-signed certificate) are moved over on the
+    next reconcile.
+  - **Unattended renewal** — `/usr/local/libexec/cnlab-platform-tls/renew.sh`, run by the systemd
+    timer `cnlab-platform-tls.timer` every 6 hours and 2 minutes after every boot on the
+    control-plane host, so certificates are renewed even while the controller is down. The timer
+    is enabled and started as soon as it is installed, and the first pass runs immediately through
+    `cnlab-platform-tls.service`. The controller rewrites the script and units when the settings
+    change (restarting the timer so the change applies at once) and also runs a pass daily. `sudo systemctl start cnlab-platform-tls` runs
+    one now; `journalctl -u cnlab-platform-tls` shows what it did.
+  - **Operator certificates** — a pair you supplied is never replaced, and never by Let's Encrypt.
+    If you also supply an issuing CA (`platform-issuing-ca.crt` / `.key`, signed by your own root in
+    `platform-ca.crt`), your certificate is renewed with it (same names, chain served by Nginx);
+    without one the pass only warns 30 days before expiry.
+  - **`platform-ca` ConfigMap** — written in `ml-backend-system` and `kube-system` of the workload
+    cluster (namespace created if missing): `ca.crt` is `platform-ca.crt` (or the host's normal
+    trusted bundle when there is no platform CA), `ca-bundle.crt` is the normal bundle plus the
+    platform CA, so in-cluster clients trust both the Let's Encrypt and the fallback certificate.
+    Pods that mount it see a new CA within about a minute. A `platform-ca` ConfigMap you created
+    yourself (without the `app.kubernetes.io/managed-by: remote-cluster-provisioner` label) is left alone.
+  - **Node trust** — the DaemonSet `kube-system/platform-ca-node-trust` (every node, control-plane
+    included, also nodes joined later by NodeProvision) keeps
+    `/etc/containers/certs.d/<userFacingIP>:8444/cnlab-platform-ca.crt` equal to the platform CA,
+    so CRI-O can pull images from the registry behind the HTTPS proxy (no restart needed). Other
+    files there are left alone. It runs `busybox:1.36` as root with no capabilities and only the
+    host's `/etc/containers/certs.d` mounted.
+  - **Setters** — besides `SITE_IP`, the package receives `SITE_REGISTRY` (`<userFacingIP>:8444`).
+    Packages must use it (image references, a `certs.d/<SITE_REGISTRY>` mount) instead of a
+    hard-coded site address.
+  - The annotation `infra.dcn.ssu.ac.kr/platform-tls` records the last successful pass (a failed
+    pass is retried every 5 minutes), and `infra.dcn.ssu.ac.kr/nginx-config-version` the installed
+    Nginx config, which is re-installed when the provisioner ships a newer one. Removing
+    `userFacingIP` removes the provisioner's certificates, CA, timer and Let's Encrypt state
+    (never an operator's files).
 - **`disableVPN`** (default `false`) — run the **whole cluster** without WireGuard, when
   `spec.host` is a public (or otherwise directly routable) IP that is fully reachable by the
   controller and by the other nodes. Set it on the **control-plane**; it decides for the cluster:
@@ -377,6 +449,50 @@ Key fields to get right:
   - Choose the mode when you create the cluster; switching an existing cluster is not supported.
 - **`gitConfig.enable`** — a **string** `"true"`/`"false"`, not a bare `true`/`false`. Only when
   `"true"` does the platform stack get deployed via GitOps.
+
+When `userFacingIP` is set, the provisioner-managed Nginx listeners and backend NodePorts are:
+
+| Nginx listener | Route | Kubernetes NodePort |
+|---|---|---:|
+| 80 | Redirect to HTTPS on 443 | — |
+| 443 | `/` portal | 30083 |
+| 443 | `/api/` | 30082 |
+| 443 | `/realms/`, `/resources/` | 30090 |
+| 443 | `/hub/`, `/user/`, `/services/` | 30080 |
+| 8443 | Advanced Monitoring | 30802 |
+| 8444 | Harbor | 30728 |
+| 8445 | Grafana | 32300 |
+| 8446 | Prometheus | 30828 |
+| 8447 | Alertmanager | 31901 |
+| 8448 | HAMi UI | 31004 |
+| 8450 | Keycloak administration | 30090 |
+
+These are site-specific NodePort mappings; verify the deployed Services before using them.
+Nginx listens on TCP 80, 443, 8443–8448, and 8450, while upstream connections use the
+NodePorts above. Allow inbound access to those listener ports through the host and network
+firewalls; the control-plane must also be able to reach its own NodePorts. Native workspace SSH
+uses separately allocated TCP NodePorts; it does not pass through these HTTPS listeners.
+
+On kubeadm-managed nodes, the provisioner adds tagged UFW rules when UFW is installed and
+active. On the control plane with `userFacingIP`, it adds:
+
+```sh
+sudo ufw allow 80/tcp comment 'cnlab-provisioner'
+sudo ufw allow 443/tcp comment 'cnlab-provisioner'
+sudo ufw allow 8443:8448/tcp comment 'cnlab-provisioner'
+sudo ufw allow 8450/tcp comment 'cnlab-provisioner'
+```
+
+On the control-plane and worker nodes it also adds
+`sudo ufw allow 30000:32767/tcp comment 'cnlab-provisioner'` for native workspace SSH
+NodePorts. This opens the full TCP NodePort range, not just SSH-specific services; restrict it
+at your network firewall if other NodePorts must not be externally reachable. UFW is not enabled
+or reconfigured by the provisioner. For `RemoteCluster` nodes in `PreserveExisting`, the
+NodePort rule is added only when `spec.safety.firewall.manage: true`. `NodeProvision` workers
+receive the NodePort rule during bootstrap. These are host UFW rules only; cloud security groups
+and other network firewalls must separately allow the NodePort range for direct access to cloud
+workers. The rules are additive and tagged; clearing `userFacingIP` removes the managed Nginx
+config but leaves the firewall rules in place.
 
 #### Provisioning a host that already runs workloads (`spec.safety`)
 
@@ -429,7 +545,7 @@ spec:
    | `gpu-allowlist-busy` | an allow-listed GPU has a compute process | yes |
    | `disk-low` | less than 15% free on the filesystem of `/var/lib` (kubelet would be in DiskPressure) | yes |
    | `existing-config-files` | the host already has the Kubernetes/CRI-O apt definitions, `/etc/default/kubelet` or the kubelet CRI-O drop-in | yes |
-   | `runtime-runc-collision` | `/usr/bin/runc` exists (owned by another package, e.g. Docker's `containerd.io`, or by nobody) and the `cnlab-runtime` package ships its own, which is never overwritten. Fix: `runtimeExcludePaths: ["/usr/bin/runc"]` | no (the exclusion is the fix) |
+| `runtime-runc-relocated` | (information, always shown) the runtime's own runc is installed at `/opt/cnlab/bin/runc` and CRI-O uses it; a host `/usr/bin/runc` (e.g. Docker's `containerd.io`) is never touched, so Docker can be installed or upgraded later without a file conflict. CRI-O and CRIU are the runtime's own: existing CRI-O/containers/CNI/CRIU configuration and runtimes are first backed up to `/var/lib/cnlab-provisioner/backup/<time>/existing-runtime.tgz`; a CRI-O/CRIU file owned by another package is diverted with `dpkg-divert` (given back on teardown). The install warns, and continues, when the private runc is older than the host's runc | not blocking |
    | `kubectl-shadowed` | the `kubectl` on `PATH` is k3s's embedded kubectl (a k3s leftover): it defaults to `/etc/rancher/k3s/k3s.yaml` and ignores `~/.kube/config`, which every kubectl step relies on. Remove or rename that link first | yes |
 
    Warnings and information (not blocking): active `ufw` (with the rules to add), running
@@ -491,13 +607,29 @@ that can change after a reboot, prefer UUIDs, which the allow-list requires anyw
 
 #### Exposing GPUs to the platform (PreserveExisting)
 
-The install leaves the vGPU plugin off. Two independent, deliberate switches decide what the platform may use; the operator
+The install leaves the vGPU plugin off on the shared host. Two independent, deliberate switches decide what the platform may use; the operator
 changes neither after the install.
 
 | Switch | Where | Effect |
 |---|---|---|
 | the node label `gpu=on` | `kubectl label node <node> gpu=on` | starts the Volcano vGPU device plugin (its nodeSelector is `gpu: "on"`) |
-| the allow-list function | the mutator `preserve-existing-vgpu-allowlist` in the PackageVariant `volcano-vgpu-device-plugin-variant` (management cluster) | limits the plugin to `spec.safety.gpuAllowList` (`NVIDIA_VISIBLE_DEVICES` and `privileged: false` on the plugin and its monitor) |
+| the allow-list function | the mutator `preserve-existing-vgpu-allowlist` in the PackageVariant `volcano-vgpu-device-plugin-variant` (management cluster) | limits the shared-host plugin to `spec.safety.gpuAllowList` (`NVIDIA_VISIBLE_DEVICES` and `privileged: false` on the plugin and its monitor) |
+
+The same function generates a second HelmRelease for AWS and GCP GPU workers
+added through `NodeProvision`. Its DaemonSet targets GPU workers with the
+cloud provider label and excludes nodes marked for restricted GPU exposure.
+It exposes all GPUs attached to each cloud VM. The shared-host DaemonSet
+excludes AWS and GCP workers.
+
+In a PreserveExisting cluster, the GPU Operator's driver and toolkit installers
+are disabled cluster-wide. Select a GPU-ready image via `spec.awsConfig.ami`
+or `spec.gcpConfig.sourceImage` with a working NVIDIA driver, container toolkit,
+and the CRI-O runtime handler required by the Volcano chart (typically
+`nvidia-legacy`). For an already deployed allow list,
+regenerate the core PackageVariants by removing the control-plane
+`RemoteCluster` annotations `infra.dcn.ssu.ac.kr/core-variants-created` and
+`infra.dcn.ssu.ac.kr/package-variants-created` after upgrading the controller.
+Approve the resulting Porch package revision so Flux can install the cloud release.
 
 **Allow-listed GPUs only:** label the node, nothing else. **All GPUs of the host:**
 
@@ -1681,6 +1813,7 @@ metrics endpoint on the controller Deployment.
 |---|---|---|
 | `clusterName` | string | Shared across every node (control-plane + workers) of one logical cluster |
 | `host` | string | LAN/public IP or hostname of the target node |
+| `userFacingIP` | string | Optional IPv4 address advertised through an external HTTPS proxy; distinct from the node address in `host` |
 | `port` | string | SSH port (e.g. `"22"`) |
 | `user` | string | SSH username |
 | `nodeInfo.nodeType` | string | `control-plane` \| `worker` |

@@ -660,11 +660,71 @@ func InitializeControlPlane(client *sshhelper.Client, cluster *infrav1.RemoteClu
 			sshhelper.ShellQuote("infra.dcn.ssu.ac.kr/hardware-type="+nsHardwareType),
 		)
 	}
-	postInitLabelCmd += " && kubectl label nodes --all infra.dcn.ssu.ac.kr/worker=true --overwrite"
+	postInitLabelCmd += " && kubectl label nodes --all infra.dcn.ssu.ac.kr/worker=true " + HostGatewayReadyLabel + " --overwrite"
 	if safe && nsHardwareType == "gpu" {
 		// gpu=on would start the GPU device plugin, which advertises every GPU of the
 		// host. Record the allow-list instead and leave the exposure to a human.
 		postInitLabelCmd = strings.ReplaceAll(postInitLabelCmd, " gpu=on ", " ") + " && " + gpuAllowlistCmd(sp, "nodes --all")
+	}
+
+	cleanupSteps := []string{
+		// Kill background apt/dpkg processes that hold the lock on fresh nodes
+		// (unattended-upgrades, apt-daily) so subsequent apt-get calls do not hang.
+		"sudo systemctl stop unattended-upgrades apt-daily.service apt-daily-upgrade.service 2>/dev/null || true",
+		"sudo systemctl disable unattended-upgrades apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true",
+		"sudo flock /var/lib/dpkg/lock-frontend -w 120 true 2>/dev/null || true",
+		"sudo apt-get -y -f install 2>/dev/null || true",
+		"sudo dpkg --configure -a 2>/dev/null || true",
+		"sudo systemctl stop kubelet 2>/dev/null || true",
+		"sudo systemctl stop crio 2>/dev/null || true",
+		"sudo kubeadm reset -f --cri-socket=unix:///var/run/crio/crio.sock 2>/dev/null || true",
+		"sudo rm -rf /etc/cni/net.d 2>/dev/null || true",
+		// kubeadm reset does NOT remove CNI-created virtual interfaces. A stale
+		// flannel.1 (VXLAN) or cni0 (bridge) left over from a previous
+		// init/reset cycle causes the next flanneld to fail with "address already in use".
+		"sudo ip link delete flannel.1 2>/dev/null || true",
+		"sudo ip link delete cni0 2>/dev/null || true",
+		"sudo ip link delete kube-ipvs0 2>/dev/null || true",
+		// Remove cnlab-runtime so the CRI-O Install phase always performs a
+		// fresh install. dpkg --remove keeps config files in /etc/ but removes
+		// all binaries, ensuring crio/criu are reinstalled from the OCI artifact.
+		"sudo dpkg --remove cnlab-runtime 2>/dev/null || true",
+	}
+	postInitSteps := []string{
+		"kubectl taint nodes --all node-role.kubernetes.io/control-plane- || kubectl taint nodes --all node-role.kubernetes.io/master- || true",
+		postInitLabelCmd,
+	}
+	if !safe || sp.ManageFirewall {
+		postInitSteps = append(postInitSteps, ufwAllowRulesStep("allow 30000:32767/tcp"))
+	}
+	// The Nginx HTTPS edge proxy. Under PreserveExisting an Nginx the host already
+	// runs is kept: only the provisioner's conf.d file is added (see
+	// nginxEdgeProxySafeInstallStep), and its read-only preflight is put in front of
+	// the safe Cleanup phase below, since that phase replaces cleanupSteps.
+	var edgeProxySafePreflight string
+	if cluster.Spec.UserFacingIP != "" {
+		installStep := nginxEdgeProxyInstallStep
+		if safe {
+			installStep = nginxEdgeProxySafeInstallStep
+			if edgeProxySafePreflight, err = nginxEdgeProxySafePreflightStep(cluster.Spec.UserFacingIP); err != nil {
+				return "", err
+			}
+		} else {
+			cleanupSteps = append([]string{nginxEdgeProxyPreflightStep()}, cleanupSteps...)
+		}
+		edgeProxyStep, err := installStep(cluster.Spec.UserFacingIP, nodeIP)
+		if err != nil {
+			return "", err
+		}
+		postInitSteps = append(postInitSteps, edgeProxyStep)
+		if !safe || sp.ManageFirewall {
+			postInitSteps = append(postInitSteps, ufwAllowRulesStep(
+				"allow 80/tcp",
+				"allow 443/tcp",
+				"allow 8443:8448/tcp",
+				"allow 8450/tcp",
+			))
+		}
 	}
 
 	crioInstallSteps := pkgruntime.InstallSteps(runtimeCfg)
@@ -683,30 +743,7 @@ func InitializeControlPlane(client *sshhelper.Client, cluster *infrav1.RemoteClu
 		// ── Phase 0: Cleanup ─────────────────────────────────────────────────────────
 		// Only runs on a fresh start (startPhase == 0).  Skipped on retries so that
 		// kubeadm reset does not undo work completed in earlier phases.
-		{Name: "Cleanup", Steps: []string{
-			// Kill background apt/dpkg processes that hold the lock on fresh nodes
-			// (unattended-upgrades, apt-daily) so subsequent apt-get calls do not hang.
-			"sudo systemctl stop unattended-upgrades apt-daily.service apt-daily-upgrade.service 2>/dev/null || true",
-			"sudo systemctl disable unattended-upgrades apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true",
-			"sudo flock /var/lib/dpkg/lock-frontend -w 120 true 2>/dev/null || true",
-			"sudo apt-get -y -f install 2>/dev/null || true",
-			"sudo dpkg --configure -a 2>/dev/null || true",
-			"sudo systemctl stop kubelet 2>/dev/null || true",
-			"sudo systemctl stop crio 2>/dev/null || true",
-			"sudo kubeadm reset -f --cri-socket=unix:///var/run/crio/crio.sock 2>/dev/null || true",
-			"sudo rm -rf /etc/cni/net.d 2>/dev/null || true",
-			// kubeadm reset does NOT remove CNI-created virtual interfaces. A stale
-			// flannel.1 (VXLAN) or cni0 (bridge) left over from a previous
-			// init/reset cycle causes the next flanneld to fail with
-			// "failed to set interface flannel.1 to UP state: address already in use".
-			"sudo ip link delete flannel.1 2>/dev/null || true",
-			"sudo ip link delete cni0 2>/dev/null || true",
-			"sudo ip link delete kube-ipvs0 2>/dev/null || true",
-			// Remove cnlab-runtime so the CRI-O Install phase always performs a
-			// fresh install. dpkg --remove keeps config files in /etc/ but removes
-			// all binaries, ensuring crio/criu are reinstalled from the OCI artifact.
-			"sudo dpkg --remove cnlab-runtime 2>/dev/null || true",
-		}},
+		{Name: "Cleanup", Steps: cleanupSteps},
 
 		// ── Phase 1: NFS server ──────────────────────────────────────────────────────
 		{Name: "NFS Server", Steps: []string{
@@ -852,10 +889,7 @@ printf '[Unit]\nAfter=crio.service\nRequires=crio.service\n' \
 			kubeadmInitSteps(kubeadmConfig, cgroupV1ConfigStep, cgroupV1PreflightArg)...)},
 
 		// ── Phase 8: Post-init ───────────────────────────────────────────────────────
-		{Name: "Post-Init", Steps: []string{
-			"kubectl taint nodes --all node-role.kubernetes.io/control-plane- || kubectl taint nodes --all node-role.kubernetes.io/master- || true",
-			postInitLabelCmd,
-		}},
+		{Name: "Post-Init", Steps: postInitSteps},
 
 		// ── Phase 9: CNI ─────────────────────────────────────────────────────────────
 		// This phase re-runs in full on every retry until "kubectl wait" below
@@ -972,6 +1006,9 @@ EOF`,
 
 	if safe {
 		phases = safeCPPhases(phases, sp, nodeIP)
+		if edgeProxySafePreflight != "" {
+			phases[0].Steps = append([]string{edgeProxySafePreflight}, phases[0].Steps...)
+		}
 	}
 	if phaseHookForTest != nil {
 		return "", phaseHookForTest(phases)
@@ -999,7 +1036,7 @@ EOF`,
 	// ── Phase 12: NFS provisioner ─────────────────────────────────────────────────
 	if startPhase <= CPPhaseNFSProvisioner {
 		if err := installNFSProvisioner(client, nodeIP); err != nil {
-			return "", fmt.Errorf("Longhorn or NFS provisioner installation failed: %w", err)
+			return "", fmt.Errorf("longhorn or NFS provisioner installation failed: %w", err)
 		}
 		if onPhaseComplete != nil {
 			onPhaseComplete(CPPhaseNFSProvisioner)
@@ -1119,6 +1156,7 @@ func extractJoinCommand(stdout string) (string, error) {
 	return "", fmt.Errorf("kubeadm output contains no 'kubeadm join' line")
 }
 
+//nolint:staticcheck // Preserve the exported function's existing result order.
 func JoinWorkerNode(client *sshhelper.Client, cpClient *sshhelper.Client, cluster *infrav1.RemoteCluster, joinCmd string, clusterParent *infrav1.RemoteCluster, startPhase int, onPhaseComplete func(int), runtimeCfg pkgruntime.Config) (error, string) {
 	log.Printf("Joining worker node %s to cluster %s", cluster.Spec.Host, cluster.Spec.ClusterName)
 
@@ -1163,6 +1201,22 @@ func JoinWorkerNode(client *sshhelper.Client, cpClient *sshhelper.Client, cluste
 		return fmt.Errorf("spec.nodeInfo.softwareConfig.%w", err), ""
 	} else if s != "" {
 		crioInstallSteps = append(crioInstallSteps, s)
+	}
+
+	joinSteps := append([]string{
+		WorkerTimeSyncSnippet(joinCmd, "sudo"),
+		// The cluster-wide flannel DaemonSet will schedule a pod onto this
+		// node once it joins. Its cni-conf.json chains the "flannel" plugin
+		// (installed by flannel's own init container) with the standard
+		// "portmap" plugin, which flannel does NOT ship — without it CRI-O
+		// rejects the whole conflist as invalid and this node's kubelet
+		// reports NetworkPluginNotReady forever. Install the standard CNI
+		// plugins bundle here so portmap is already present before the
+		// flannel pod lands. Idempotent: skipped once portmap is present.
+		pkgruntime.CNIPluginsInstallScript(),
+	}, joinWorkerStepsFor(joinCmd, clean)...)
+	if !safe || sp.ManageFirewall {
+		joinSteps = append(joinSteps, ufwAllowRulesStep("allow 30000:32767/tcp"))
 	}
 
 	phases := []ProvisionPhase{
@@ -1262,18 +1316,7 @@ sudo systemctl restart crio || { sudo journalctl -xeu crio.service --no-pager >&
 		}},
 
 		// ── Phase 8: kubeadm join ─────────────────────────────────────────────────────
-		{Name: "kubeadm Join", Steps: append([]string{
-			WorkerTimeSyncSnippet(joinCmd, "sudo"),
-			// The cluster-wide flannel DaemonSet will schedule a pod onto this
-			// node once it joins. Its cni-conf.json chains the "flannel" plugin
-			// (installed by flannel's own init container) with the standard
-			// "portmap" plugin, which flannel does NOT ship — without it CRI-O
-			// rejects the whole conflist as invalid and this node's kubelet
-			// reports NetworkPluginNotReady forever. Install the standard CNI
-			// plugins bundle here so portmap is already present before the
-			// flannel pod lands. Idempotent: skipped once portmap is present.
-			pkgruntime.CNIPluginsInstallScript(),
-		}, joinWorkerStepsFor(joinCmd, clean)...)},
+		{Name: "kubeadm Join", Steps: joinSteps},
 	}
 	phases = append(phases, sharedStoragePhases(joinCmd)...)
 
@@ -1353,6 +1396,7 @@ sudo systemctl restart crio || { sudo journalctl -xeu crio.service --no-pager >&
 			sshhelper.ShellQuote(nodeName), sshhelper.ShellQuote("hardware-type="+cluster.Spec.NodeInfo.HardwareType),
 		)
 	}
+	labelAndTaintCmd += fmt.Sprintf(" && kubectl label node %s %s --overwrite", sshhelper.ShellQuote(nodeName), HostGatewayReadyLabel)
 	if safe && strings.EqualFold(cluster.Spec.NodeInfo.HardwareType, "gpu") {
 		labelAndTaintCmd = strings.Replace(labelAndTaintCmd, " gpu=on ", " ", 1) + " && " + gpuAllowlistCmd(sp, "node "+sshhelper.ShellQuote(nodeName))
 	}

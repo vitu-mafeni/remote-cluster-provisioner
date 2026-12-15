@@ -38,6 +38,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	infrav1 "dcn.ssu.ac.kr/infra/api/v1"
+	"dcn.ssu.ac.kr/infra/pkg/kubeadm"
 	sshhelper "dcn.ssu.ac.kr/infra/pkg/ssh"
 )
 
@@ -52,7 +53,7 @@ const (
 	// annotationWorkerFinalizePending holds the worker's node IP between the
 	// moment the join succeeded and the moment the worker's Ready status and the
 	// control-plane's usedIPAddresses entry have both been recorded, so a failure
-	// in between is retried instead of being lost. The value "none" means there is
+	// in between is retried instead of being lost. The value workerFinalizeComplete means there is
 	// no IP to record.
 	annotationWorkerFinalizePending = "infra.dcn.ssu.ac.kr/worker-finalize-pending"
 
@@ -531,7 +532,7 @@ func (r *RemoteClusterReconciler) finalizeWorkerJoin(
 	}
 
 	pending := cluster.Annotations[annotationWorkerFinalizePending]
-	if pending != "" && pending != "none" {
+	if pending != "" && pending != workerFinalizeComplete {
 		if _, err := r.handleCreateUpdateNodeProvisionConfig(ctx, cluster, clusterParent, sshClientCP, pending, "update"); err != nil {
 			return fmt.Errorf("updating NodeProvisionNetConfig with used IP: %w", err)
 		}
@@ -587,8 +588,8 @@ func (r *RemoteClusterReconciler) labelWorkerNode(ctx context.Context, cluster *
 	}
 
 	labelCmd := fmt.Sprintf(
-		"kubectl label node %s infra.dcn.ssu.ac.kr/worker=true infra.dcn.ssu.ac.kr/hardware-type=%s --overwrite",
-		shQuote(nodeName), shQuote(hwLabel),
+		"kubectl label node %s infra.dcn.ssu.ac.kr/worker=true infra.dcn.ssu.ac.kr/hardware-type=%s %s --overwrite",
+		shQuote(nodeName), shQuote(hwLabel), kubeadm.HostGatewayReadyLabel,
 	)
 	if out, err := sshhelper.RunCtx(ctx, sshClientCP, labelCmd); err != nil {
 		return fmt.Errorf("kubectl label node %s: %w: %s", nodeName, err, strings.TrimSpace(out))

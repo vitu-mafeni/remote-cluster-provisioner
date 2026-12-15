@@ -536,6 +536,11 @@ fi`); rerr != nil {
 	}
 	log.Printf("[%s] kubeadm join completed", nodeProvision.Name)
 
+	reportStep("allowing workspace SSH NodePorts through UFW")
+	if rerr := runStep("configuring workspace SSH UFW rule", 1, 1, kubeadm.WorkspaceSSHNodePortFirewallStep()); rerr != nil {
+		return fail(rerr)
+	}
+
 	// ============================================================
 	// Post-join: restart kubelet to ensure --node-ip is active
 	//
@@ -746,9 +751,13 @@ func readVPNServerAddresses(ctx context.Context, vpnServerClient *sshhelper.Clie
 	if err != nil {
 		return nil, fmt.Errorf("reading VPN server wg0 address: %w", err)
 	}
-	var addrs []string
-	for _, m := range ipv4AddrLineR.FindAllStringSubmatch(out, -1) {
-		addrs = append(addrs, m[1])
+	matches := ipv4AddrLineR.FindAllStringSubmatch(out, -1)
+	if len(matches) == 0 {
+		return nil, nil
+	}
+	addrs := make([]string, len(matches))
+	for i, m := range matches {
+		addrs[i] = m[1]
 	}
 	return addrs, nil
 }
