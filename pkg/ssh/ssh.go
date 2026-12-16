@@ -133,10 +133,23 @@ func knownHostKeyAlgorithms(cb cryptossh.HostKeyCallback, addr string) []string 
 	return algos
 }
 
-// dial connects with one deadline covering TCP connect plus handshake (the
-// earlier of dialTimeout and ctx's deadline), aborts as soon as ctx is
-// cancelled, and starts the keepalive loop.
+// dial connects directly (no jump host) and returns a Client. See dialHop.
 func dial(ctx context.Context, host string, port int, config *cryptossh.ClientConfig) (*Client, error) {
+	conn, err := dialHop(ctx, nil, host, port, config)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{Conn: conn}, nil
+}
+
+// dialHop opens one SSH connection to host:port: over TCP when via is nil,
+// otherwise through a direct-tcpip channel of the already connected via (an
+// SSH jump host, as OpenSSH's ProxyJump does). One deadline covers connect
+// plus handshake (the earlier of dialTimeout and ctx's deadline), the attempt
+// aborts as soon as ctx is cancelled, and the keepalive loop is started.
+func dialHop(
+	ctx context.Context, via *cryptossh.Client, host string, port int, config *cryptossh.ClientConfig,
+) (*cryptossh.Client, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -147,13 +160,23 @@ func dial(ctx context.Context, host string, port int, config *cryptossh.ClientCo
 	if algos := knownHostKeyAlgorithms(config.HostKeyCallback, addr); len(algos) > 0 {
 		config.HostKeyAlgorithms = algos
 	}
-	var d net.Dialer
-	nc, err := d.DialContext(ctx, "tcp", addr)
+	var (
+		nc  net.Conn
+		err error
+	)
+	if via == nil {
+		var d net.Dialer
+		nc, err = d.DialContext(ctx, "tcp", addr)
+	} else {
+		nc, err = via.DialContext(ctx, "tcp", addr)
+	}
 	if err != nil {
 		return nil, err
 	}
 	// NewClientConn has no timeout or context of its own: bound it with the
-	// same deadline and close the socket if ctx is cancelled mid-handshake.
+	// same deadline (a TCP socket honours it; a jump host's channel does not,
+	// so there the AfterFunc below is what enforces it) and close the
+	// connection if ctx ends mid-handshake.
 	if dl, ok := ctx.Deadline(); ok {
 		_ = nc.SetDeadline(dl)
 	}
@@ -169,6 +192,119 @@ func dial(ctx context.Context, host string, port int, config *cryptossh.ClientCo
 	_ = nc.SetDeadline(time.Time{})
 	conn := cryptossh.NewClient(sconn, chans, reqs)
 	go keepAlive(conn)
+	return conn, nil
+}
+
+// Endpoint is one SSH hop: an address, a login user and its credential.
+type Endpoint struct {
+	Host string
+	// Port is the SSH port; 0 means 22.
+	Port int
+	User string
+	// Credential is a PEM-encoded private key (recognised by its
+	// "-----BEGIN" header) or, otherwise, a password.
+	Credential string
+}
+
+func (e Endpoint) port() int {
+	if e.Port <= 0 {
+		return 22
+	}
+	return e.Port
+}
+
+func (e Endpoint) String() string {
+	return e.User + "@" + net.JoinHostPort(e.Host, strconv.Itoa(e.port()))
+}
+
+// AuthMethod returns the auth method for credential: public-key auth when it
+// is a PEM private key, password auth otherwise.
+func AuthMethod(credential string) (cryptossh.AuthMethod, error) {
+	if !strings.HasPrefix(strings.TrimSpace(credential), "-----BEGIN") {
+		return cryptossh.Password(credential), nil
+	}
+	// Normalize line endings and surrounding whitespace that can creep in
+	// when keys are stored in Kubernetes secrets or pasted into YAML files.
+	privateKey := strings.TrimSpace(credential)
+	privateKey = strings.ReplaceAll(privateKey, "\r\n", "\n")
+	privateKey = strings.ReplaceAll(privateKey, "\r", "\n")
+	signer, err := parsePrivateKey([]byte(privateKey))
+	if err != nil {
+		return nil, fmt.Errorf("ssh: %w", err)
+	}
+	return cryptossh.PublicKeys(signer), nil
+}
+
+func (e Endpoint) clientConfig() (*cryptossh.ClientConfig, error) {
+	auth, err := AuthMethod(e.Credential)
+	if err != nil {
+		return nil, err
+	}
+	return &cryptossh.ClientConfig{
+		User:            e.User,
+		Auth:            []cryptossh.AuthMethod{auth},
+		HostKeyCallback: hostKeyCallback(),
+		Timeout:         dialTimeout,
+	}, nil
+}
+
+// DialCtx connects to target, tunnelling through jumps in order when any are
+// given (like "ssh -J jump1,jump2 target"): the first jump is dialled over
+// TCP, every later hop and the target through the previous hop. Each hop
+// authenticates with its own credential and its host key is checked under
+// its own address (the target's as written, e.g. "10.10.0.201", as OpenSSH
+// does), and each hop's connect plus handshake gets up to dialTimeout.
+//
+// The returned Client owns the jump connections: closing Client.Conn (or
+// losing it) closes them too, so callers handle it like a direct connection.
+// On error every connection opened so far is closed.
+func DialCtx(ctx context.Context, target Endpoint, jumps ...Endpoint) (*Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	chain := make([]*cryptossh.Client, 0, len(jumps))
+	closeChain := func() {
+		for i := len(chain) - 1; i >= 0; i-- {
+			_ = chain[i].Close()
+		}
+	}
+	var via *cryptossh.Client
+	for i, j := range jumps {
+		cfg, err := j.clientConfig()
+		if err != nil {
+			closeChain()
+			return nil, fmt.Errorf("ssh jump host %s: %w", j, err)
+		}
+		conn, err := dialHop(ctx, via, j.Host, j.port(), cfg)
+		if err != nil {
+			closeChain()
+			if i == 0 {
+				return nil, fmt.Errorf("ssh jump host %s: %w", j, err)
+			}
+			return nil, fmt.Errorf("ssh jump host %s via %s: %w", j, jumps[i-1], err)
+		}
+		chain = append(chain, conn)
+		via = conn
+	}
+	cfg, err := target.clientConfig()
+	if err != nil {
+		closeChain()
+		return nil, err
+	}
+	conn, err := dialHop(ctx, via, target.Host, target.port(), cfg)
+	if err != nil {
+		closeChain()
+		if len(jumps) > 0 {
+			return nil, fmt.Errorf("ssh %s via jump host %s: %w", target, jumps[len(jumps)-1], err)
+		}
+		return nil, err
+	}
+	if len(chain) > 0 {
+		go func() {
+			_ = conn.Wait()
+			closeChain()
+		}()
+	}
 	return &Client{Conn: conn}, nil
 }
 
@@ -242,22 +378,18 @@ func ConnectWithPrivateKey(host string, port int, user, privateKey string) (*Cli
 // ConnectWithPrivateKeyCtx dials with public-key auth; the attempt is
 // abandoned when ctx ends and never takes longer than dialTimeout.
 func ConnectWithPrivateKeyCtx(ctx context.Context, host string, port int, user, privateKey string) (*Client, error) {
-	// Normalize line endings and surrounding whitespace that can creep in
-	// when keys are stored in Kubernetes secrets or pasted into YAML files.
-	privateKey = strings.TrimSpace(privateKey)
-	privateKey = strings.ReplaceAll(privateKey, "\r\n", "\n")
-	privateKey = strings.ReplaceAll(privateKey, "\r", "\n")
-
-	signer, err := parsePrivateKey([]byte(privateKey))
-	if err != nil {
+	if !strings.HasPrefix(strings.TrimSpace(privateKey), "-----BEGIN") {
+		// Not PEM: fail as an unparsable key, never fall back to password auth.
+		_, err := parsePrivateKey([]byte(strings.TrimSpace(privateKey)))
 		return nil, fmt.Errorf("ssh: %w", err)
 	}
-
+	auth, err := AuthMethod(privateKey)
+	if err != nil {
+		return nil, err
+	}
 	config := &cryptossh.ClientConfig{
-		User: user,
-		Auth: []cryptossh.AuthMethod{
-			cryptossh.PublicKeys(signer),
-		},
+		User:            user,
+		Auth:            []cryptossh.AuthMethod{auth},
 		HostKeyCallback: hostKeyCallback(),
 		Timeout:         dialTimeout,
 	}

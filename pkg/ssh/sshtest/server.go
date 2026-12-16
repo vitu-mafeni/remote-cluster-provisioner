@@ -5,6 +5,7 @@
 package sshtest
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -15,6 +16,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"sync"
 	"syscall"
 	"testing"
@@ -29,6 +31,24 @@ type Options struct {
 	Env []string
 	// HostKeys are the host key signers; defaults to one ed25519 and one ecdsa key.
 	HostKeys []cryptossh.Signer
+
+	// User, when set, is the only login name accepted.
+	User string
+	// Password, when set, is accepted for password auth.
+	Password string
+	// AuthorizedKeys, when set, are accepted for public-key auth.
+	// With neither Password nor AuthorizedKeys set, no authentication is
+	// required.
+	AuthorizedKeys []cryptossh.PublicKey
+
+	// AllowTCPForward makes the server act as a jump host: "direct-tcpip"
+	// channels (ssh -J / ProxyJump) are connected to the requested address,
+	// after rewriting it through Forward when it has an entry for it.
+	AllowTCPForward bool
+	// Forward maps a requested "host:port" to the address actually dialled,
+	// so tests can use unresolvable names (e.g. "node.internal:22") that only
+	// this jump host can reach.
+	Forward map[string]string
 }
 
 // Server is a running fake SSH server.
@@ -40,6 +60,24 @@ type Server struct {
 	opts Options
 	ln   net.Listener
 	wg   sync.WaitGroup
+
+	mu        sync.Mutex
+	active    int
+	forwarded []string
+}
+
+// ActiveConns is the number of SSH connections currently open on the server.
+func (s *Server) ActiveConns() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active
+}
+
+// Forwarded lists the addresses "direct-tcpip" channels asked for, in order.
+func (s *Server) Forwarded() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.forwarded...)
 }
 
 // NewSigners returns an ed25519 and an ecdsa (P-256) signer.
@@ -71,7 +109,7 @@ func Start(t testing.TB, opts Options) *Server {
 		ed, ec := NewSigners(t)
 		opts.HostKeys = []cryptossh.Signer{ed, ec}
 	}
-	cfg := &cryptossh.ServerConfig{NoClientAuth: true}
+	cfg := serverConfig(opts)
 	for _, k := range opts.HostKeys {
 		cfg.AddHostKey(k)
 	}
@@ -100,6 +138,43 @@ func Start(t testing.TB, opts Options) *Server {
 	return s
 }
 
+func serverConfig(opts Options) *cryptossh.ServerConfig {
+	if opts.Password == "" && len(opts.AuthorizedKeys) == 0 {
+		return &cryptossh.ServerConfig{
+			NoClientAuth: true,
+			NoClientAuthCallback: func(c cryptossh.ConnMetadata) (*cryptossh.Permissions, error) {
+				if opts.User != "" && c.User() != opts.User {
+					return nil, fmt.Errorf("unknown user %q", c.User())
+				}
+				return nil, nil
+			},
+		}
+	}
+	userOK := func(c cryptossh.ConnMetadata) bool { return opts.User == "" || c.User() == opts.User }
+	cfg := &cryptossh.ServerConfig{}
+	if opts.Password != "" {
+		cfg.PasswordCallback = func(c cryptossh.ConnMetadata, pw []byte) (*cryptossh.Permissions, error) {
+			if userOK(c) && string(pw) == opts.Password {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("password rejected for %q", c.User())
+		}
+	}
+	if len(opts.AuthorizedKeys) > 0 {
+		cfg.PublicKeyCallback = func(c cryptossh.ConnMetadata, key cryptossh.PublicKey) (*cryptossh.Permissions, error) {
+			if userOK(c) {
+				for _, k := range opts.AuthorizedKeys {
+					if bytes.Equal(k.Marshal(), key.Marshal()) {
+						return nil, nil
+					}
+				}
+			}
+			return nil, fmt.Errorf("key rejected for %q", c.User())
+		}
+	}
+	return cfg
+}
+
 // Dial connects a client that trusts any host key.
 func (s *Server) Dial(t testing.TB) *cryptossh.Client {
 	t.Helper()
@@ -121,6 +196,14 @@ func (s *Server) serve(nc net.Conn, cfg *cryptossh.ServerConfig) {
 		return
 	}
 	defer func() { _ = conn.Close() }()
+	s.mu.Lock()
+	s.active++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.active--
+		s.mu.Unlock()
+	}()
 	go func() {
 		for r := range reqs {
 			if r.WantReply {
@@ -129,6 +212,10 @@ func (s *Server) serve(nc net.Conn, cfg *cryptossh.ServerConfig) {
 		}
 	}()
 	for nch := range chans {
+		if nch.ChannelType() == "direct-tcpip" && s.opts.AllowTCPForward {
+			go s.forward(nch)
+			continue
+		}
 		if nch.ChannelType() != "session" {
 			_ = nch.Reject(cryptossh.UnknownChannelType, "only sessions")
 			continue
@@ -139,6 +226,44 @@ func (s *Server) serve(nc net.Conn, cfg *cryptossh.ServerConfig) {
 		}
 		go s.session(ch, chReqs)
 	}
+}
+
+// forward serves a "direct-tcpip" channel: it connects to the requested
+// address (rewritten through Options.Forward) and copies both ways.
+func (s *Server) forward(nch cryptossh.NewChannel) {
+	var p struct {
+		Host       string
+		Port       uint32
+		OriginHost string
+		OriginPort uint32
+	}
+	if err := cryptossh.Unmarshal(nch.ExtraData(), &p); err != nil {
+		_ = nch.Reject(cryptossh.ConnectionFailed, "bad direct-tcpip payload")
+		return
+	}
+	want := net.JoinHostPort(p.Host, strconv.Itoa(int(p.Port)))
+	s.mu.Lock()
+	s.forwarded = append(s.forwarded, want)
+	s.mu.Unlock()
+	addr := want
+	if a, ok := s.opts.Forward[want]; ok {
+		addr = a
+	}
+	tc, err := net.Dial("tcp", addr)
+	if err != nil {
+		_ = nch.Reject(cryptossh.ConnectionFailed, err.Error())
+		return
+	}
+	ch, reqs, err := nch.Accept()
+	if err != nil {
+		_ = tc.Close()
+		return
+	}
+	go cryptossh.DiscardRequests(reqs)
+	var once sync.Once
+	closeBoth := func() { once.Do(func() { _ = ch.Close(); _ = tc.Close() }) }
+	go func() { _, _ = io.Copy(tc, ch); closeBoth() }()
+	go func() { _, _ = io.Copy(ch, tc); closeBoth() }()
 }
 
 func (s *Server) session(ch cryptossh.Channel, reqs <-chan *cryptossh.Request) {

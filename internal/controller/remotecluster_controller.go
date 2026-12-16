@@ -300,6 +300,12 @@ func (r *RemoteClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			log.Error(err, "persisting SSH credential copy (non-fatal)")
 		}
 	}
+	// Same for the jump host's own credential, when it has one.
+	if jumpSecret, err := r.getJumpAuthSecret(ctx, cluster); err == nil && jumpSecret != nil {
+		if err := r.ensureControllerSecretCopy(ctx, cluster, jumpSecret, cluster.Name+controllerJumpAuthSuffix); err != nil {
+			log.Error(err, "persisting SSH jump host credential copy (non-fatal)")
+		}
+	}
 
 	// Protect the VPN SSH credential secret the same way (not used at all when
 	// the VPN is disabled).
@@ -2383,7 +2389,14 @@ func (r *RemoteClusterReconciler) getControllerAuthSecret(ctx context.Context, c
 // ensures the copy is GC'd automatically once the CR's finalizer is removed,
 // so it is never orphaned.
 func (r *RemoteClusterReconciler) ensureControllerAuthSecret(ctx context.Context, cluster *infrav1.RemoteCluster, userSecret *corev1.Secret) error {
-	copyName := cluster.Name + controllerAuthSuffix
+	return r.ensureControllerSecretCopy(ctx, cluster, userSecret, cluster.Name+controllerAuthSuffix)
+}
+
+// ensureControllerSecretCopy creates or updates copyName, a controller-owned
+// copy of userSecret owned by the RemoteCluster (GC'd with it).
+func (r *RemoteClusterReconciler) ensureControllerSecretCopy(
+	ctx context.Context, cluster *infrav1.RemoteCluster, userSecret *corev1.Secret, copyName string,
+) error {
 
 	existing := &corev1.Secret{}
 	err := r.Get(ctx, types.NamespacedName{Name: copyName, Namespace: cluster.Namespace}, existing)
@@ -2433,13 +2446,51 @@ func secretDataEqual(a, b map[string][]byte) bool {
 }
 
 func (r *RemoteClusterReconciler) getSSHClient(ctx context.Context, cluster *infrav1.RemoteCluster) (*sshhelper.Client, error) {
-	var secretRef *infrav1.SecretKeyReference
-	if cluster.Spec.Auth.SSHPrivateKeySecretRef != nil {
-		secretRef = cluster.Spec.Auth.SSHPrivateKeySecretRef
-	} else if cluster.Spec.Auth.PasswordSecretRef != nil {
-		secretRef = cluster.Spec.Auth.PasswordSecretRef
+	credential, err := r.resolveSSHCredential(ctx, cluster, cluster.Spec.Auth, "spec.auth", cluster.Name+controllerAuthSuffix)
+	if err != nil {
+		return nil, err
+	}
+
+	var host string
+	viaVPN := cluster.Spec.VPNConfig.IP != "" && !effectiveVPNDisabled(cluster)
+	if viaVPN {
+		host = cluster.Spec.VPNConfig.IP
 	} else {
-		return nil, fmt.Errorf("no SSH auth credentials configured in spec.auth")
+		host = cluster.Spec.Host
+	}
+
+	// Over the VPN the controller reaches the node directly; spec.host may sit
+	// behind the jump host.
+	var jumps []sshhelper.Endpoint
+	if !viaVPN {
+		if jumps, err = r.sshJumpEndpoints(ctx, cluster, credential); err != nil {
+			return nil, err
+		}
+	}
+
+	port := parsePort(cluster.Spec.Port, 22)
+	sshClient, err := sshhelper.DialCtx(ctx,
+		sshhelper.Endpoint{Host: host, Port: port, User: cluster.Spec.User, Credential: credential}, jumps...)
+	if err != nil {
+		return nil, fmt.Errorf("SSH connect to %s:%d: %w", host, port, err)
+	}
+	return sshClient, nil
+}
+
+// resolveSSHCredential returns the credential auth points at (private key
+// first, else password). When the user's Secret is gone it falls back to the
+// controller-owned copy named copyName (see ensureControllerSecretCopy), so a
+// RemoteCluster can still be torn down. field names auth in error messages.
+func (r *RemoteClusterReconciler) resolveSSHCredential(
+	ctx context.Context, cluster *infrav1.RemoteCluster, auth infrav1.RemoteClusterAuth, field, copyName string,
+) (string, error) {
+	var secretRef *infrav1.SecretKeyReference
+	if auth.SSHPrivateKeySecretRef != nil {
+		secretRef = auth.SSHPrivateKeySecretRef
+	} else if auth.PasswordSecretRef != nil {
+		secretRef = auth.PasswordSecretRef
+	} else {
+		return "", fmt.Errorf("no SSH auth credentials configured in %s", field)
 	}
 
 	secret := &corev1.Secret{}
@@ -2448,16 +2499,16 @@ func (r *RemoteClusterReconciler) getSSHClient(ctx context.Context, cluster *inf
 		Namespace: cluster.Namespace,
 	}, secret); err != nil {
 		if !apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("fetching SSH credential secret %q: %w", secretRef.Name, err)
+			return "", fmt.Errorf("fetching SSH credential secret %q: %w", secretRef.Name, err)
 		}
 		// User-managed secret is gone — fall back to the controller-owned copy.
-		ctrlSecret, ctrlErr := r.getControllerAuthSecret(ctx, cluster)
-		if ctrlErr != nil {
-			return nil, fmt.Errorf("fetching SSH credential secret %q (and controller copy %q): %w",
-				secretRef.Name, cluster.Name+controllerAuthSuffix, err)
+		ctrlSecret := &corev1.Secret{}
+		if ctrlErr := r.Get(ctx, types.NamespacedName{Name: copyName, Namespace: cluster.Namespace}, ctrlSecret); ctrlErr != nil {
+			return "", fmt.Errorf("fetching SSH credential secret %q (and controller copy %q): %w",
+				secretRef.Name, copyName, err)
 		}
 		logf.FromContext(ctx).Info("User SSH secret not found, falling back to controller copy",
-			"userSecret", secretRef.Name)
+			"userSecret", secretRef.Name, "copy", copyName)
 		secret = ctrlSecret
 	}
 
@@ -2469,32 +2520,65 @@ func (r *RemoteClusterReconciler) getSSHClient(ctx context.Context, cluster *inf
 				credentialBytes = v
 			}
 		} else {
-			return nil, fmt.Errorf("key %q not found in secret %q", secretRef.Key, secretRef.Name)
+			return "", fmt.Errorf("key %q not found in secret %q", secretRef.Key, secretRef.Name)
 		}
 	}
+	return string(credentialBytes), nil
+}
 
-	var host string
-	if cluster.Spec.VPNConfig.IP != "" && !effectiveVPNDisabled(cluster) {
-		host = cluster.Spec.VPNConfig.IP
-	} else {
-		host = cluster.Spec.Host
-	}
+// controllerJumpAuthSuffix names the controller-owned copy of the jump host's
+// credential Secret (spec.sshJumpHost.auth), kept for the same reason as the
+// spec.auth copy: the node can still be reset if the user's Secret is deleted
+// before the RemoteCluster.
+const controllerJumpAuthSuffix = "-controller-jump-auth"
 
-	// VPN-aware SSH tunnelling is not yet implemented; skip if VPNConfig is set.
+// sshJumpEndpoints returns the jump host to tunnel through when dialling
+// spec.host (spec.sshJumpHost), or nil when none is configured. Its user and
+// credential default to the node's (spec.user, nodeCredential).
+func (r *RemoteClusterReconciler) sshJumpEndpoints(
+	ctx context.Context, cluster *infrav1.RemoteCluster, nodeCredential string,
+) ([]sshhelper.Endpoint, error) {
+	j := cluster.Spec.SSHJumpHost
+	if j == nil {
+		return nil, nil
+	}
+	host := strings.TrimSpace(j.Host)
+	if host == "" {
+		return nil, fmt.Errorf("spec.sshJumpHost.host is empty")
+	}
+	user := j.User
+	if user == "" {
+		user = cluster.Spec.User
+	}
+	cred := nodeCredential
+	if j.Auth != nil {
+		c, err := r.resolveSSHCredential(ctx, cluster, *j.Auth, "spec.sshJumpHost.auth", cluster.Name+controllerJumpAuthSuffix)
+		if err != nil {
+			return nil, fmt.Errorf("SSH jump host credential: %w", err)
+		}
+		cred = c
+	}
+	return []sshhelper.Endpoint{{Host: host, Port: parsePort(j.Port, 22), User: user, Credential: cred}}, nil
+}
 
-	credential := string(credentialBytes)
-	var sshClient *sshhelper.Client
-	var err error
-	port := parsePort(cluster.Spec.Port, 22)
-	if strings.HasPrefix(strings.TrimSpace(credential), "-----BEGIN") {
-		sshClient, err = sshhelper.ConnectWithPrivateKeyCtx(ctx, host, port, cluster.Spec.User, credential)
-	} else {
-		sshClient, err = sshhelper.ConnectCtx(ctx, host, port, cluster.Spec.User, credential)
+// getJumpAuthSecret fetches the user Secret of spec.sshJumpHost.auth, if any.
+func (r *RemoteClusterReconciler) getJumpAuthSecret(ctx context.Context, cluster *infrav1.RemoteCluster) (*corev1.Secret, error) {
+	j := cluster.Spec.SSHJumpHost
+	if j == nil || j.Auth == nil {
+		return nil, nil
 	}
-	if err != nil {
-		return nil, fmt.Errorf("SSH connect to %s:%d: %w", host, port, err)
+	ref := j.Auth.SSHPrivateKeySecretRef
+	if ref == nil {
+		ref = j.Auth.PasswordSecretRef
 	}
-	return sshClient, nil
+	if ref == nil {
+		return nil, nil
+	}
+	secret := &corev1.Secret{}
+	if err := r.Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: cluster.Namespace}, secret); err != nil {
+		return nil, err
+	}
+	return secret, nil
 }
 
 // createClusterRepo creates the Porch Repository, Nephio Repository, and access tokens on the

@@ -472,6 +472,11 @@ func (r *NodeProvisionReconciler) reconcileProvisioning(
 		return res, err
 	}
 
+	if np.Spec.SSHJumpHost != nil && np.Spec.Provider != mlv1alpha1.CloudProviderOnPrem {
+		return r.failNodeProvision(ctx, np, fmt.Sprintf(
+			"spec.sshJumpHost is only supported for provider OnPrem, not %s", np.Spec.Provider))
+	}
+
 	switch np.Spec.Provider {
 	case mlv1alpha1.CloudProviderAWS:
 		return r.reconcileAWSProvisioning(ctx, np, secret)
@@ -1864,7 +1869,15 @@ func (r *NodeProvisionReconciler) getSSHClientPostJoin(ctx context.Context, np *
 	if user == "" {
 		user = "ubuntu"
 	}
-	return dialSSH(ctx, host, np.Spec.SSHPort, user, string(credBytes))
+	// Over the VPN the controller reaches the node directly; any other
+	// address is the node's own, which may sit behind the jump host.
+	var jumps []ssh.Endpoint
+	if host != np.Status.VpnIP {
+		if jumps, err = r.sshJumpEndpoints(ctx, np, user, string(credBytes)); err != nil {
+			return nil, err
+		}
+	}
+	return dialSSH(ctx, host, np.Spec.SSHPort, user, string(credBytes), jumps...)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -2641,7 +2654,49 @@ func (r *NodeProvisionReconciler) getSSHClient(ctx context.Context, np *mlv1alph
 	if user == "" {
 		user = "ubuntu"
 	}
-	return dialSSH(ctx, host, np.Spec.SSHPort, user, string(credBytes))
+	jumps, err := r.sshJumpEndpoints(ctx, np, user, string(credBytes))
+	if err != nil {
+		return nil, err
+	}
+	return dialSSH(ctx, host, np.Spec.SSHPort, user, string(credBytes), jumps...)
+}
+
+// sshJumpEndpoints returns the jump host to tunnel through when dialling the
+// node's own address (spec.sshJumpHost), or nil when none is configured or the
+// provider is not OnPrem (cloud nodes are reached on their own addresses).
+// The jump host's user and credential default to the node's.
+func (r *NodeProvisionReconciler) sshJumpEndpoints(ctx context.Context, np *mlv1alpha1.NodeProvision, nodeUser, nodeCred string) ([]ssh.Endpoint, error) {
+	j := np.Spec.SSHJumpHost
+	if j == nil || np.Spec.Provider != mlv1alpha1.CloudProviderOnPrem {
+		return nil, nil
+	}
+	host := strings.TrimSpace(j.Host)
+	if host == "" {
+		return nil, fmt.Errorf("spec.sshJumpHost.host is empty")
+	}
+	user := j.User
+	if user == "" {
+		user = nodeUser
+	}
+	cred := nodeCred
+	if ref := j.CredentialsRef; ref != nil && ref.Name != "" {
+		// Same rule as spec.credentialsRef: only the NodeProvision's namespace.
+		if ref.Namespace != "" && ref.Namespace != np.Namespace {
+			return nil, fmt.Errorf(
+				"spec.sshJumpHost.credentialsRef.namespace %q is not allowed: the Secret must be in the NodeProvision's namespace %q (leave namespace empty)",
+				ref.Namespace, np.Namespace)
+		}
+		secret := &corev1.Secret{}
+		if err := r.Get(ctx, client.ObjectKey{Name: ref.Name, Namespace: np.Namespace}, secret); err != nil {
+			return nil, fmt.Errorf("fetching SSH jump host credential secret %q: %w", ref.Name, err)
+		}
+		b, err := resolveSecretKey(secret, ref.Key)
+		if err != nil {
+			return nil, fmt.Errorf("SSH jump host credential: %w", err)
+		}
+		cred = string(b)
+	}
+	return []ssh.Endpoint{{Host: host, Port: effectiveSSHPort(j.Port), User: user, Credential: cred}}, nil
 }
 
 // getVPNServerSSHClient creates an SSH client to the WireGuard VPN server.
@@ -2852,14 +2907,11 @@ func resolveSecretKey(secret *corev1.Secret, key string) ([]byte, error) {
 	return nil, fmt.Errorf("no usable credential key found in secret %q (tried: privateKey, id_rsa, ssh-privatekey, password, key)", secret.Name)
 }
 
-// dialSSH auto-detects the auth method from the credential value.
-// The attempt is abandoned as soon as ctx ends.
-func dialSSH(ctx context.Context, host string, port int, user, credential string) (*ssh.Client, error) {
-	port = effectiveSSHPort(port)
-	if strings.HasPrefix(strings.TrimSpace(credential), "-----BEGIN") {
-		return ssh.ConnectWithPrivateKeyCtx(ctx, host, port, user, credential)
-	}
-	return ssh.ConnectCtx(ctx, host, port, user, credential)
+// dialSSH auto-detects the auth method from the credential value (PEM key or
+// password), tunnelling through jumps when any are given. The attempt is
+// abandoned as soon as ctx ends.
+func dialSSH(ctx context.Context, host string, port int, user, credential string, jumps ...ssh.Endpoint) (*ssh.Client, error) {
+	return ssh.DialCtx(ctx, ssh.Endpoint{Host: host, Port: effectiveSSHPort(port), User: user, Credential: credential}, jumps...)
 }
 
 // defaultSSHPort is used when spec.sshPort is unset. Cloud nodes (AWS, GCP)

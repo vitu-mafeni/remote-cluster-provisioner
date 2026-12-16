@@ -358,6 +358,63 @@ spec:
                 type: string
               role:
                 type: string
+              sshJumpHost:
+                description: |-
+                  SSHJumpHost is a bastion the controller tunnels its SSH connections
+                  through when the node is not directly reachable, like OpenSSH's
+                  ProxyJump: the controller logs in to the jump host and asks it to open
+                  a TCP connection to spec.ipAddress (or spec.hostname):spec.sshPort,
+                  over which it then logs in to the node with spec.credentialsRef.
+
+                  It is used whenever the controller dials the node's own address:
+                  SSH validation, provisioning, and the best-effort reset on deletion.
+                  Once the node has a WireGuard VPN IP, the controller reaches the node
+                  over the VPN directly and the jump host is no longer needed.
+
+                  The node's host key is verified (when SSH_KNOWN_HOSTS_FILE is set)
+                  under the node's address as written in spec, the jump host's under
+                  host:port, as OpenSSH does.
+
+                  Only supported for provider OnPrem.
+                properties:
+                  credentialsRef:
+                    description: |-
+                      CredentialsRef names the Secret holding the jump host's credential: a
+                      PEM private key or a password, auto-detected as for the node. The
+                      Secret must be in the NodeProvision's namespace (namespace may be left
+                      empty). When omitted, the node's spec.credentialsRef is used for the
+                      jump host too.
+                    properties:
+                      key:
+                        description: |-
+                          Key is the data key within the secret that holds the credential.
+                          When omitted the controller tries well-known names: privateKey, id_rsa,
+                          ssh-privatekey, password, key.
+                        type: string
+                      name:
+                        type: string
+                      namespace:
+                        type: string
+                    type: object
+                  host:
+                    description: |-
+                      Host is the jump host's address (IP or DNS name) as reachable from the
+                      controller.
+                    minLength: 1
+                    type: string
+                  port:
+                    description: Port is the jump host's SSH port. Defaults to 22.
+                    maximum: 65535
+                    minimum: 0
+                    type: integer
+                  user:
+                    description: |-
+                      User is the login name on the jump host. Defaults to the node's SSH user
+                      (spec.sshUsernameOverride, else "ubuntu").
+                    type: string
+                required:
+                - host
+                type: object
               sshPort:
                 type: integer
               sshUsernameOverride:

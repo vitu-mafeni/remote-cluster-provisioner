@@ -1,0 +1,90 @@
+# ============================================================
+# NodeProvision behind an SSH jump host (bastion / ProxyJump).
+#
+# Equivalent of this ~/.ssh/config:
+#
+#   Host H100
+#       HostName 10.10.0.201
+#       User aibox-kou-a
+#       ProxyJump Tofino65x
+#   Host Tofino65x
+#       HostName 163.152.182.101
+#       User admin
+#       Port 3401
+#
+# The controller logs in to the jump host, asks it to open a TCP
+# connection to ipAddress:sshPort (10.10.0.201:22), and logs in to
+# the node over that. Once the node has its WireGuard VPN IP, the
+# controller reaches it over the VPN directly and the jump host is
+# no longer used (only again for the best-effort reset on delete).
+#
+# Keep the VPN enabled (the default): the node's private address
+# 10.10.0.201 is not routable from the control plane, so it cannot
+# be the kubelet node IP. The node must be able to reach the
+# WireGuard server's public endpoint (UDP) outbound.
+#
+# The SSH user must have passwordless sudo on the node (and on
+# nothing else: the jump host only forwards, no command runs there).
+# ============================================================
+apiVersion: ml.dcn.ssu.ac.kr/v1alpha1
+kind: NodeProvision
+metadata:
+  name: h100
+  namespace: default
+spec:
+  provider: OnPrem
+  clusterName: my-cluster        # the NodeProvisionNetConfig's spec.clusterName
+  role: worker
+  hardwareType: gpu              # pre-pulls the "gpu" images too
+  nodeLabel: gpu
+
+  # ── The node, as the JUMP HOST sees it ───────────────────────
+  ipAddress: "10.10.0.201"       # HostName in the ssh config
+  sshPort: 22                    # the node's port behind the jump host
+  sshUsernameOverride: aibox-kou-a
+  credentialsRef:
+    name: h100-ssh
+    key: id_rsa
+
+  # ── The jump host, as the CONTROLLER sees it ─────────────────
+  sshJumpHost:
+    host: "163.152.182.101"
+    port: 3401                   # default 22
+    user: admin                  # default: sshUsernameOverride (else "ubuntu")
+    credentialsRef:              # default: spec.credentialsRef
+      name: tofino65x-ssh        # must be in the NodeProvision's namespace
+      key: id_rsa
+
+---
+# Credential for aibox-kou-a@10.10.0.201 (the node).
+# Auto-detected: "-----BEGIN ..." → private key, anything else → password.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: h100-ssh
+  namespace: default
+type: Opaque
+stringData:
+  id_rsa: |
+    -----BEGIN OPENSSH PRIVATE KEY-----
+    <private key authorised for aibox-kou-a on the H100>
+    -----END OPENSSH PRIVATE KEY-----
+
+---
+# Credential for admin@163.152.182.101:3401 (the jump host).
+# The admin account only needs TCP forwarding allowed
+# (sshd: AllowTcpForwarding yes / local, the default).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tofino65x-ssh
+  namespace: default
+type: Opaque
+stringData:
+  id_rsa: |
+    -----BEGIN OPENSSH PRIVATE KEY-----
+    <private key authorised for admin on Tofino65x>
+    -----END OPENSSH PRIVATE KEY-----
+  # Or, for password auth, use a "password" key instead and set
+  # sshJumpHost.credentialsRef.key: password
+  # password: "..."
