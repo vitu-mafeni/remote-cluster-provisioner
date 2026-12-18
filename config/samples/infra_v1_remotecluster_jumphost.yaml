@@ -1,0 +1,101 @@
+# ============================================================================
+# RemoteCluster behind an SSH jump host (bastion / ProxyJump).
+#
+# Equivalent of this ~/.ssh/config:
+#
+#   Host H100
+#       HostName 10.10.0.201
+#       User aibox-kou-a
+#       ProxyJump Tofino65x
+#   Host Tofino65x
+#       HostName 163.152.182.101
+#       User admin
+#       Port 3401
+#
+# The controller logs in to the jump host, asks it to open a TCP connection to
+# spec.host:spec.port (10.10.0.201:22) and logs in to the node over that.
+# spec.host / spec.port are therefore the node's address AS THE JUMP HOST SEES
+# IT. No command runs on the jump host; it only forwards (sshd
+# AllowTcpForwarding, on by default).
+#
+# When the jump host is used:
+#   - disableVPN: true            → always (spec.host is the only address).
+#   - VPN, vpnConfig.ip empty     → yes (spec.host is dialled).
+#   - VPN, vpnConfig.ip set       → no: the node is reached over WireGuard
+#                                   directly; sshJumpHost is ignored.
+#
+# This example: a single-box GPU cluster on the H100 without a VPN. 10.10.0.201
+# is bound to the H100's own interface, so it is a valid kubelet node IP / API
+# advertise address. Workers that join it must be able to reach
+# https://10.10.0.201:6443 (i.e. be on the same 10.10.0.x network).
+# ============================================================================
+apiVersion: infra.dcn.ssu.ac.kr/v1
+kind: RemoteCluster
+metadata:
+  name: h100
+  namespace: default
+spec:
+  clusterName: "h100"
+
+  # ── The node, as the JUMP HOST sees it ────────────────────────────────────
+  host: "10.10.0.201"          # HostName in the ssh config
+  port: "22"
+  user: "aibox-kou-a"
+  auth:
+    sshPrivateKeySecretRef:
+      name: h100-ssh
+      key: id_rsa
+
+  # ── The jump host, as the CONTROLLER sees it ──────────────────────────────
+  sshJumpHost:
+    host: "163.152.182.101"
+    port: "3401"               # default "22"
+    user: "admin"              # default: spec.user
+    auth:                      # default: spec.auth; same shape as spec.auth
+      sshPrivateKeySecretRef:  # or passwordSecretRef
+        name: tofino65x-ssh
+        key: id_rsa
+
+  disableVPN: true
+
+  nodeInfo:
+    nodeType: "control-plane"
+    hardwareType: "gpu"
+    softwareConfig:
+      kubernetesVersion: "v1.35.0"
+
+  # H100 is a shared server already running other workloads? Consider
+  # PreserveExisting (requires disableVPN: true), see the user guide:
+  # safety:
+  #   mode: PreserveExisting
+  #   gpuAllowList: ["GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"]
+
+---
+# Credential for aibox-kou-a@10.10.0.201 (the node). Needs passwordless sudo.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: h100-ssh
+  namespace: default
+type: Opaque
+stringData:
+  id_rsa: |
+    -----BEGIN OPENSSH PRIVATE KEY-----
+    <private key authorised for aibox-kou-a on the H100>
+    -----END OPENSSH PRIVATE KEY-----
+
+---
+# Credential for admin@163.152.182.101:3401 (the jump host). The controller
+# keeps a copy (h100-controller-jump-auth, owned by the RemoteCluster) so the
+# node can still be reset on delete if this Secret is removed first.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tofino65x-ssh
+  namespace: default
+type: Opaque
+stringData:
+  id_rsa: |
+    -----BEGIN OPENSSH PRIVATE KEY-----
+    <private key authorised for admin on Tofino65x>
+    -----END OPENSSH PRIVATE KEY-----

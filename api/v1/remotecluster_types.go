@@ -45,8 +45,26 @@ type RemoteClusterSpec struct {
 	User      string    `json:"user"`
 	NodeInfo  NodeInfo  `json:"nodeInfo,omitempty"`
 
-	Auth      RemoteClusterAuth `json:"auth"`
-	GitConfig GitConfig         `json:"gitConfig,omitempty"`
+	Auth RemoteClusterAuth `json:"auth"`
+
+	// SSHJumpHost is a bastion the controller tunnels its SSH connections
+	// through when spec.host is not directly reachable, like OpenSSH's
+	// ProxyJump: the controller logs in to the jump host and asks it to open
+	// a TCP connection to spec.host:spec.port, over which it then logs in to
+	// the node as spec.user with spec.auth. spec.host and spec.port are
+	// therefore the node's address as the JUMP HOST sees it.
+	//
+	// It is used whenever the controller dials spec.host: always with
+	// spec.disableVPN, and with the VPN while spec.vpnConfig.ip is empty.
+	// When spec.vpnConfig.ip is set (VPN mode) the controller reaches the node
+	// over WireGuard directly and the jump host is not used.
+	//
+	// The node's host key is verified (when SSH_KNOWN_HOSTS_FILE is set)
+	// under spec.host as written, the jump host's under [host]:port, as
+	// OpenSSH does.
+	// +optional
+	SSHJumpHost *SSHJumpHost `json:"sshJumpHost,omitempty"`
+	GitConfig   GitConfig    `json:"gitConfig,omitempty"`
 
 	// DisableVPN runs the cluster without WireGuard. Use it when spec.host is
 	// an IP that is directly reachable by the controller and by the other
@@ -165,6 +183,29 @@ type SafetyFirewall struct {
 	// +optional
 	// +kubebuilder:validation:MaxItems=32
 	APIServerCIDRs []string `json:"apiServerCIDRs,omitempty"`
+}
+
+// SSHJumpHost describes an SSH bastion (jump host) in front of a node.
+type SSHJumpHost struct {
+	// Host is the jump host's address (IP or DNS name) as reachable from the
+	// controller.
+	// +kubebuilder:validation:MinLength=1
+	Host string `json:"host"`
+
+	// Port is the jump host's SSH port. Defaults to "22".
+	// +optional
+	Port string `json:"port,omitempty"`
+
+	// User is the login name on the jump host. Defaults to spec.user.
+	// +optional
+	User string `json:"user,omitempty"`
+
+	// Auth holds the jump host's credential, exactly like spec.auth (one of
+	// sshPrivateKeySecretRef or passwordSecretRef; a value starting with
+	// "-----BEGIN" is a private key, anything else a password). The Secret
+	// is read from the RemoteCluster's namespace. Defaults to spec.auth.
+	// +optional
+	Auth *RemoteClusterAuth `json:"auth,omitempty"`
 }
 
 type VPNConfig struct {

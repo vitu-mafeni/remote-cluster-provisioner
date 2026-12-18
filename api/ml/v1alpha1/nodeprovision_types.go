@@ -59,6 +59,33 @@ type CredentialsRef struct {
 	Key string `json:"key,omitempty"`
 }
 
+// SSHJumpHost describes an SSH bastion (jump host) in front of a node.
+type SSHJumpHost struct {
+	// Host is the jump host's address (IP or DNS name) as reachable from the
+	// controller.
+	// +kubebuilder:validation:MinLength=1
+	Host string `json:"host"`
+
+	// Port is the jump host's SSH port. Defaults to 22.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=65535
+	// +optional
+	Port int `json:"port,omitempty"`
+
+	// User is the login name on the jump host. Defaults to the node's SSH user
+	// (spec.sshUsernameOverride, else "ubuntu").
+	// +optional
+	User string `json:"user,omitempty"`
+
+	// CredentialsRef names the Secret holding the jump host's credential: a
+	// PEM private key or a password, auto-detected as for the node. The
+	// Secret must be in the NodeProvision's namespace (namespace may be left
+	// empty). When omitted, the node's spec.credentialsRef is used for the
+	// jump host too.
+	// +optional
+	CredentialsRef *CredentialsRef `json:"credentialsRef,omitempty"`
+}
+
 // AWSConfig holds AWS-specific parameters for EC2 node provisioning.
 type AWSConfig struct {
 	// VPC ID where the instance will be launched, e.g. "vpc-0123456789abcdef0".
@@ -300,6 +327,25 @@ type NodeProvisionSpec struct {
 	SSHUsernameOverride string `json:"sshUsernameOverride,omitempty"`
 
 	CredentialsRef CredentialsRef `json:"credentialsRef,omitempty"`
+
+	// SSHJumpHost is a bastion the controller tunnels its SSH connections
+	// through when the node is not directly reachable, like OpenSSH's
+	// ProxyJump: the controller logs in to the jump host and asks it to open
+	// a TCP connection to spec.ipAddress (or spec.hostname):spec.sshPort,
+	// over which it then logs in to the node with spec.credentialsRef.
+	//
+	// It is used whenever the controller dials the node's own address:
+	// SSH validation, provisioning, and the best-effort reset on deletion.
+	// Once the node has a WireGuard VPN IP, the controller reaches the node
+	// over the VPN directly and the jump host is no longer needed.
+	//
+	// The node's host key is verified (when SSH_KNOWN_HOSTS_FILE is set)
+	// under the node's address as written in spec, the jump host's under
+	// host:port, as OpenSSH does.
+	//
+	// Only supported for provider OnPrem.
+	// +optional
+	SSHJumpHost *SSHJumpHost `json:"sshJumpHost,omitempty"`
 
 	// DisableVPN provisions the node without a WireGuard tunnel: no VPN server
 	// connection, IP allocation, peer, WireGuard package/config or security
